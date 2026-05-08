@@ -1,0 +1,76 @@
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    # ── Pyro API (FRC) ────────────────────────────────────────────────────────
+    pyro_base_url: str
+    pyro_api_key: str
+    pyro_login_id: str
+    pyro_password: str
+    pyro_secret_key: str
+
+    # ── Oracle DB (BCD + VANITYSALE tables) ──────────────────────────────────
+    oracle_user: str
+    oracle_password: str
+    oracle_dsn: str              # host:port/service_name
+
+    # ── Postgres DB (all other tables) ────────────────────────────────────────
+    pg_host: str
+    pg_port: int = 5432
+    pg_database: str
+    pg_user: str
+    pg_password: str
+    pg_min_conn: int = 2
+    pg_max_conn: int = 10
+
+    # ── Deployment ────────────────────────────────────────────────────────────
+    callback_base_url: str
+
+    # ── Scheduler ─────────────────────────────────────────────────────────────
+    enable_scheduler: bool = True
+    batch_population_hour: int = 7
+    batch_population_minute: int = 0
+    oracle_batch_fetch_size: int = 500
+
+    # ── FRC recharge processing ───────────────────────────────────────────────
+    recharge_batch_size: int = 500
+
+    # ── FancySale debit credentials ───────────────────────────────────────────
+    fancysale_api_key: str = ""
+    fancysale_login_id: str = ""
+    fancysale_password: str = ""
+    fancysale_secret_key: str = ""
+    fancysale_enabled: bool = True
+    fancysale_batch_size: int = 200
+    fancysale_interval_minutes: int = 30
+
+    # ── SimSwap debit credentials (creds present; feature off by default) ─────
+    simswap_api_key: str = ""
+    simswap_login_id: str = ""
+    simswap_password: str = ""
+    simswap_secret_key: str = ""
+    simswap_enabled: bool = False
+
+    # ── ESIM debit credentials (creds present; feature off by default) ────────
+    esim_api_key: str = ""
+    esim_login_id: str = ""
+    esim_password: str = ""
+    esim_secret_key: str = ""
+    esim_enabled: bool = False
+
+    # ── Stuck-record cleanup thresholds ───────────────────────────────────────
+    # FancySale: reset Oracle CAF_ENTRY_DONE P→N after this many minutes
+    fancysale_stuck_minutes: int = 10
+
+    # FRC: mark Postgres push_flag P→F after this many minutes
+    # Must be > 60 (status_checker window is 2–60 min)
+    frc_stuck_minutes: int = 75
+
+
+settings = Settings()
