@@ -23,25 +23,24 @@ STATUS_REGISTERED = 2002
 def _parse_pyro_response(resp: httpx.Response, label: str) -> dict:
     """
     Parse a Pyro API response.
-    Tries decrypt first; falls back to plain json if that fails.
+    Tries plain JSON first; falls back to decrypting JSON if that fails.
     """
     raw = resp.text.strip()
     logger.debug("%s raw response: %s", label, raw[:200])
 
     try:
+        return resp.json()
+    except Exception as json_err:
+        logger.debug("%s: plain JSON parse failed (%s); trying decrypt", label, json_err)
+
+    try:
         return json.loads(decrypt(raw, settings.pyro_secret_key))
     except Exception as dec_err:
         logger.error("%s: both plain JSON and decrypt failed. Raw: %s", label, raw[:300])
-    try:
-
-        return resp.json()
-    except Exception as json_err:
-        logger.error("%s: response is not valid JSON. Error: %s. Raw: %s",
-                     label, json_err, raw[:300])
         return {
             "statusCode": -1,
             "status": "ERROR",
-            "message": f"Response parse failed: {json_err}",
+            "message": f"Response parse failed: {dec_err}",
         }
 
 

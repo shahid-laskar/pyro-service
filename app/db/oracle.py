@@ -72,6 +72,10 @@ def close_oracle_pool() -> None:
         logger.info("Oracle pool closed")
 
 
+def is_oracle_pool_ready() -> bool:
+    return _pool is not None
+
+
 @contextmanager
 def get_oracle_conn() -> Generator[cx_Oracle.Connection, None, None]:
     conn = _pool.acquire()
@@ -198,3 +202,19 @@ def update_bcd_status(
     except Exception as exc:
         logger.error("BCD writeback failed (non-fatal): caf=%s reqid=%s status=%s err=%s",
                      caf_serial_no, reqid, frc_flow_status, exc)
+        try:
+            from app.db.writeback_outbox import record_oracle_writeback_failure
+            record_oracle_writeback_failure(
+                flow_type="FRC",
+                operation="update_bcd_status",
+                reference_id=str(caf_serial_no),
+                target_status=frc_flow_status,
+                payload={
+                    "caf_serial_no": caf_serial_no,
+                    "reqid": reqid,
+                    "remarks": remarks,
+                },
+                error_detail=str(exc),
+            )
+        except Exception:
+            logger.exception("Failed to record BCD writeback failure in outbox")

@@ -1,1152 +1,637 @@
-# FRC Pyro Recharge Service — Complete Guide
----
+﻿# Sanchar Mitra Pyro Services
 
-## Table of Contents
+This repository contains a Python FastAPI service that connects Sanchar Mitra data with the Pyro API.
 
-1. [What does this service do?](#1-what-does-this-service-do)
-2. [How it fits into the bigger picture](#2-how-it-fits-into-the-bigger-picture)
-3. [The complete data flow — step by step](#3-the-complete-data-flow--step-by-step)
-4. [Project structure explained](#4-project-structure-explained)
-5. [Every file explained](#5-every-file-explained)
-6. [Database tables explained](#6-database-tables-explained)
-7. [Status codes and what they mean](#7-status-codes-and-what-they-mean)
-8. [Setting up from scratch](#8-setting-up-from-scratch)
-9. [Docker and Docker Compose — what they are and how to use them](#9-docker-and-docker-compose--what-they-are-and-how-to-use-them)
-10. [Step-by-step deployment using Docker Compose](#10-step-by-step-deployment-using-docker-compose)
-11. [Verifying everything works](#11-verifying-everything-works)
-12. [Day-to-day operations](#12-day-to-day-operations)
-13. [Troubleshooting common problems](#13-troubleshooting-common-problems)
-14. [Quick reference](#14-quick-reference)
+It currently supports two business flows:
 
----
+1. FRC recharge: finds newly activated subscribers, creates First Recharge requests, sends them to Pyro, receives final results, and updates Oracle/PostgreSQL.
+2. Debit services: debits dealer/vendor wallets for service transactions. FancySale is implemented. SimSwap and ESIM adapters exist but are not implemented yet.
 
-## 1. What does this service do?
+The service uses FastAPI, APScheduler, Oracle, PostgreSQL, httpx, and 3DES encryption.
 
-When a new mobile subscriber gets a SIM activated through Sanchar Mitra, they are
-entitled to a **First Recharge (FRC)** — a mandatory initial top-up that activates
-their prepaid account on the BSNL network.
+## Beginner Summary
 
-This service automates that process end to end:
+This service is an automated background worker. It does not provide a normal user interface. It runs scheduled jobs and exposes API endpoints for health checks, Pyro callbacks, and manual admin triggers.
 
-1. Every morning it reads the Oracle database to find newly activated subscribers
-   who need an FRC but haven't received one yet.
-2. It looks up the correct recharge plan and vendor (ctopup) details from PostgreSQL.
-3. It submits a recharge request to the **Pyro payment gateway API** on behalf of
-   the vendor.
-4. It waits for Pyro to confirm the recharge was successful (via a callback or by
-   polling).
-5. It updates all relevant records to reflect the outcome.
+For FRC recharge, the service:
 
-Without this service, someone would have to manually trigger FRC recharges for every
-new activation — potentially hundreds per day.
+1. Reads activated subscribers from Oracle.
+2. Reads FRC plan, amount, dealer, and MPIN details from PostgreSQL.
+3. Creates a tracking row in PostgreSQL.
+4. Updates Oracle so the same subscriber is not picked again.
+5. Sends the recharge request to Pyro.
+6. Receives final success/failure through callback or status check.
+7. Updates PostgreSQL and Oracle with the final result.
 
----
+For FancySale debit, the service:
 
-## 2. How it fits into the bigger picture
+1. Reads eligible FancySale records from Oracle.
+2. Claims them by marking them as processing.
+3. Calls Pyro wallet-adjustment API.
+4. Updates Oracle with success or failure.
+5. Writes a PostgreSQL audit log.
 
-```
-┌─────────────────────────────────────────────────────────────────┐
-│                        BSNL Systems                             │
-│                                                                 │
-│  Sanchar Mitra App                                              │
-│  (dealer/retailer app)                                          │
-│       │                                                         │
-│       │ Activates subscriber, sets HLR_FINAL_ACT_DATE in BCD   │
-│       ▼                                                         │
-│  Oracle DB ──────────── BCD Table                               │
-│  (CAF_ADMIN schema)     (FRC_FLOW_STATUS starts as 'NP')        │
-│                                                                 │
-│  PostgreSQL DB ───────── cos_bcd        (EKYC subscriber data)  │
-│  (public schema)  ────── ctop_master    (vendor/ctopup details) │
-│                   ────── frc_plan_table (recharge plan amounts) │
-│                   ────── frc_pyro_request_data  ◄── WE WRITE    │
-│                   ────── frc_txn_log            ◄── WE WRITE    │
-│                                                                 │
-│  THIS SERVICE ◄──────────────────────────────────────────────── │
-│  (FRC Pyro Recharge)                                            │
-│       │                                                         │
-│       │ Sends recharge requests                                 │
-│       ▼                                                         │
-│  Pyro Payment Gateway API                                       │
-│  (external system — Pyro Holdings Pvt. Ltd.)                    │
-│       │                                                         │
-│       │ Sends back result via callback POST                     │
-│       ▼                                                         │
-│  THIS SERVICE (receives callback at /smpyro/callback/recharge)  │
-└─────────────────────────────────────────────────────────────────┘
-```
+## Important Terms
 
-**Two databases:** This service connects to both Oracle (for BCD) and PostgreSQL
-(for everything else). Oracle uses the `cx_Oracle` Python library. PostgreSQL uses
-the `psycopg2` library.
-
-**One external API:** Pyro's recharge API. All communication is encrypted using
-3DES encryption — the request body is encrypted before sending, and the response
-body is encrypted and must be decrypted after receiving.
-
----
-
-## 3. The complete data flow — step by step
-
-Understanding this flow is the most important thing. Everything else in this document
-explains how each step is implemented.
-
-### Phase 1 — Batch Population (runs every 1 hour )
-
-```
-STEP 1: Query Oracle BCD table
-        Filter: ACTIVATION_STATUS ='C' ← subscriber is activated
-                HLR_FINAL_ACT_DATE IS NOT NULL   ← subscriber is activated
-                FRC_FLOW_STATUS = 'NP'            ← not yet processed
-                FRC_REQID IS NULL                 ← no prior FRC request
-        Result: list of GSM numbers + CAF serial numbers
-
-STEP 2: For each GSM number, query Postgres cos_bcd, cos_bcd_dkyc
-        Check: frc_plan_name, frc_plan_code, frc_category_code,
-               frc_ctopup_number, frc_ctopup_number_mpin are ALL non-null
-        If any is null → skip (this subscriber doesn't need FRC)
-        in cos_bcd_dkyc, there is no plan_code ??
-        Also joins: ctop_master   → get vendorid, vendormsisdn
-                    frc_plan_table → get frcamt (the amount to recharge)
-
-STEP 3: Encrypt the MPIN from cos_bcd using 3DES before saving
-
-STEP 4: Insert one row per subscriber into Postgres frc_pyro_request_data
-        push_flag = 'N'  (Not yet pushed to Pyro)
-
-STEP 5: Write back to Oracle BCD:
-        FRC_FLOW_STATUS = 'RQ'  (Request Queued)
-        FRC_REQID = reqid       (links BCD to our new row)
-        ← This prevents the same subscriber being picked up tomorrow
-```
-
-### Phase 2 — Recharge Dispatch (runs every 30 minutes)
-
-```
-STEP 6: Query Postgres frc_pyro_request_data
-        Filter: push_flag IN ('N', 'E')  ← new or retry rows
-
-STEP 7: For each row:
-        a. Get a fresh actionToken from Pyro API
-           (actionToken is single-use, expires in 1 minute)
-        b. Build recharge request payload:
-           { dealerMsisdn, destMsisdn, amount, clientTxnId, mpin }
-        c. Encrypt the entire JSON payload with 3DES
-        d. POST to Pyro /epin-vendor-api/recharge
-        e. Decrypt the response
-
-STEP 8: Handle response:
-        statusCode 2002 → "Registered" — Pyro accepted the request
-                          push_flag = 'P'  (Pushed, awaiting callback)
-                          BCD FRC_FLOW_STATUS = 'W'  (Waiting)
-        statusCode 5006/5007/etc → Data error — cannot retry
-                          push_flag = 'F'  (Failed permanently)
-                          BCD FRC_FLOW_STATUS = 'ID' (Invalid Data)
-        statusCode 500 → Pyro internal error — retry later
-                          push_flag = 'E'  (Error, will retry)
-```
-
-### Phase 3 — Result Handling (two paths)
-
-**Path A: Callback (preferred — Pyro calls us)**
-```
-STEP 9a: Pyro POSTs to https://mitra.bsnl.co.in/smpyro/callback/recharge
-         Body contains: transactionId, statusCode, dealerBalanceAfter, etc.
-         Our service looks up the row using transactionId → pyro_trans_id
-
-STEP 10a: Update Postgres frc_pyro_request_data:
-          If statusCode 2000 (SUCCESS): push_flag = 'Y'
-          If anything else:             push_flag = 'F'
-
-STEP 11a: Update Oracle BCD:
-          If success: FRC_FLOW_STATUS = 'P'  (Processed)
-          If failure: FRC_FLOW_STATUS = 'F'  (Failed)
-```
-
-**Path B: Status Check / Watchdog (fallback — if no callback after 2 minutes)**
-```
-STEP 9b: Every 5 minutes, check for rows where:
-         push_flag = 'P' AND pushed more than 2 minutes ago
-
-STEP 10b: POST to Pyro /epin-vendor-api/transaction-status
-          Response tells us if the recharge succeeded or failed
-
-STEP 11b: Same DB updates as Path A
-          Extra: BCD FRC_FLOW_STATUS = 'NR' on first check (No Response received)
-```
-
----
-
-## 4. Project structure explained
-
-```
-frc_recharge_service/
-│
-├── main.py                      ← Entry point. Starts everything.
-├── requirements.txt             ← Python packages needed
-├── .env                         ← Your secret config (never commit this)
-├── .env.example                 ← Template showing what .env should contain
-├── Dockerfile                   ← Instructions to build the Docker image
-├── docker-compose.yml           ← Runs the app + nginx together
-│
-├── app/                         ← All application code lives here
-│   ├── config.py                ← Reads settings from .env file
-│   ├── encryption.py            ← 3DES encrypt/decrypt functions
-│   ├── processor.py             ← Recharge dispatch loop
-│   ├── status_checker.py        ← Fallback watchdog
-│   ├── callback.py              ← Receives results from Pyro
-│   ├── scheduler.py             ← Schedules all jobs (cron-like)
-│   ├── pyro_client.py           ← Makes HTTP calls to Pyro API
-│   │
-│   ├── auth/
-│   │   └── token_manager.py     ← Manages Pyro API tokens
-│   │
-│   ├── db/
-│   │   ├── oracle.py            ← Oracle BCD table operations
-│   │   └── postgres.py          ← PostgreSQL operations
-│   │
-│   └── batch/
-│       └── populator.py         ← Daily batch: Oracle + Postgres → frc_pyro_request_data
-│
-├── sql/
-│   └── 01_create_tables.sql     ← Run this once to create Postgres tables
-│
-└── nginx/
-    ├── conf.d/frc.conf          ← Nginx reverse proxy configuration
-    └── ssl/                     ← Put your SSL certificates here
-```
-
-**Why this structure?** Each file has a single clear responsibility. If the recharge
-logic breaks, you look in `processor.py`. If Oracle queries are slow, you look in
-`db/oracle.py`. This makes debugging much easier.
-
----
-
-## 5. Every file explained
-
-### `main.py` — The entry point
-
-This is where the application starts. When you run `uvicorn main:app`, Python reads
-this file first.
-
-It does four things at startup:
-1. Creates a connection pool to PostgreSQL (a pool means multiple connections are kept
-   ready, so the app doesn't have to reconnect every time it needs to query the DB)
-2. Creates a connection pool to Oracle (same concept)
-3. Authenticates with the Pyro API to get tokens
-4. Starts the scheduler (which will trigger all the timed jobs)
-
-It also defines the FastAPI web application and registers the URL routes (endpoints).
-
-**Key endpoints defined here:**
-- `GET /health` — Just returns `{"status": "ok"}`. Used by Docker to check if the
-  service is running.
-- `POST /admin/trigger-batch-population` — Manually runs the batch job right now
-  instead of waiting for 07:00. Useful for testing.
-- `POST /admin/trigger-recharge` — Manually runs the recharge dispatch right now.
-- `POST /admin/trigger-status-check` — Manually runs the status checker right now.
-
----
-
-### `app/config.py` — Configuration
-
-This file reads your `.env` file and makes all the settings available throughout
-the application.
-
-For example, when any file needs the Pyro API URL, it imports `settings` from this
-file and uses `settings.pyro_base_url`. This means you only ever set the URL in one
-place (`.env`) and it's available everywhere.
-
-**How pydantic-settings works:** It automatically reads environment variables. The
-variable name in `.env` is the field name in uppercase. So `pyro_base_url` in the
-Python class maps to `PYRO_BASE_URL` in the `.env` file.
-
----
-
-### `app/encryption.py` — 3DES Encrypt/Decrypt
-
-Pyro requires all API request bodies to be encrypted before sending, and all
-responses are also encrypted. This file handles that.
-
-**The algorithm (you don't need to understand the math, just the concept):**
-- The secret key (a string like `7416358166xxxxxx`) is hashed with SHA-1 to
-  produce a 20-byte key, then padded to 24 bytes with zeros
-- The message is encrypted using Triple-DES in ECB mode
-- The result is encoded as Base64 (text-safe representation of binary data)
-- Trailing `=` padding is stripped (Pyro's Java implementation does this)
-
-**Two functions:**
-- `encrypt(message, secret_key)` — call before sending any request body to Pyro
-- `decrypt(encrypted_text, secret_key)` — call after receiving any response from Pyro
-
-**Important:** Pyro callback bodies are NOT encrypted — Pyro decrypts them before
-posting to your callback URL. So `callback.py` does NOT call `decrypt()`.
-
----
-
-### `app/auth/token_manager.py` — Pyro API Authentication
-
-Before making any recharge call, you need to prove who you are to Pyro. This is
-done through three types of tokens. This file manages all three.
-
-**sessionToken** (valid 24 hours):
-- Obtained by calling `POST /auth-api/authentication` with your loginId and password
-- Used as a header in subsequent API calls
-- Re-obtained automatically every day at 00:05 by the scheduler
-
-**accessToken** (valid 15 minutes):
-- Refreshed using `GET /auth-api/refresh-access-token`
-- Must be refreshed before getting an actionToken
-- Expiry time is read from the JWT token itself (JWT tokens contain their expiry
-  time encoded inside them)
-
-**actionToken** (valid 1 minute, single-use):
-- Generated fresh for EVERY recharge call using `GET /auth-api/generate-action-token`
-- This is the most important security mechanism — it prevents replaying old requests
-- Must be generated immediately before the recharge POST, not earlier
-
-**Why a singleton?** There is only ONE instance of `PyroAuthService` in the whole
-application (the `token_manager` object at the bottom of the file). Every part of
-the application imports and uses that same object. This ensures tokens are shared
-and not duplicated.
-
----
-
-### `app/db/oracle.py` — Oracle Database (BCD)
-
-This file manages the connection pool to Oracle and all read/write operations on
-the `CAF_ADMIN.BCD` table.
-
-**Reading:** `fetch_eligible_bcd_records()` queries BCD for subscribers ready for
-FRC. The key filter `FRC_FLOW_STATUS = 'NP'` ensures we never process the same
-subscriber twice.
-
-**Writing — 4 functions:**
-- `batch_writeback_bcd_rq()` — After batch population succeeds, sets BCD to `'RQ'`
-  for all inserted rows. This is the idempotency guard.
-- `update_bcd_status()` — Updates a single BCD row's status at each stage.
-
-**Important design choice:** BCD writeback failures are **non-fatal**. The function
-wraps every call in `try/except` and logs errors without stopping the main flow. This
-is intentional — if the BCD update fails but the Postgres row was inserted, the
-Postgres unique constraint will prevent a duplicate insert next time, so the data
-stays consistent.
-
----
-
-### `app/db/postgres.py` — PostgreSQL Database
-
-This is the largest DB file because PostgreSQL holds most of the working data.
-
-**Connection pool:** Uses `psycopg2.pool.ThreadedConnectionPool` which is safe to use
-across multiple threads. The context manager `get_pg_conn()` automatically commits
-on success and rolls back on error.
-
-**Source data functions (batch population):**
-- `fetch_cos_bcd_for_gsms()` — The main join query. For a list of GSM numbers,
-  retrieves all FRC-related fields from `cos_bcd`, joined with `ctop_master` (vendor
-  details) and `frc_plan_table` (recharge amount). Only returns rows where all five
-  FRC indicator fields are non-null.
-- `bulk_insert_frc_requests()` — Inserts rows using `execute_batch()` for efficiency.
-  Uses `RETURNING reqid, caf_serial_no` so we know which rows were actually inserted
-  (some may be skipped by the `ON CONFLICT DO NOTHING` clause).
-
-**State machine functions:**
-- `fetch_pending_rows()` — Gets rows with `push_flag IN ('N', 'E')` for processing
-- `mark_as_pushed()` — Sets `push_flag = 'P'` after Pyro accepts the request
-- `mark_as_success()` — Sets `push_flag = 'Y'` on confirmed success
-- `mark_as_failed()` — Sets `push_flag = 'F'` (permanent) or `'E'` (retry)
-
-**Async wrappers:** Because `psycopg2` is a synchronous library (it blocks while
-waiting for the database), all functions have `async_*` wrapper versions at the
-bottom of the file. These use `asyncio.to_thread()` to run the blocking database
-call in a separate thread, freeing up the main event loop to handle other requests
-while waiting.
-
-**Transaction log:** `insert_txn_log()` writes one record to `frc_txn_log` for every
-API call made. This gives you a complete audit trail. It never raises exceptions —
-log failures are just logged.
-
----
-
-### `app/batch/populator.py` — Daily Batch Population
-
-This file orchestrates Phase 1. It is called every 1 hour and
-can also be triggered manually via the admin endpoint.
-
-**Step by step:**
-1. Calls `fetch_eligible_bcd_records()` from `oracle.py`
-2. Takes the list of GSM numbers and calls `fetch_cos_bcd_for_gsms()` from `postgres.py`
-3. Validates each row — checks that vendor details and plan amount were found
-4. Encrypts the MPIN using `encrypt()` from `encryption.py`
-5. Calls `bulk_insert_frc_requests()` which returns `(reqid, caf_serial_no)` pairs
-6. Calls `batch_writeback_bcd_rq()` with those pairs to update Oracle BCD
-
-**Summary dict:** The function returns a dictionary with counts — how many records
-were fetched from Oracle, how many had FRC data in Postgres, how many were inserted,
-how many were skipped and why. This is logged and returned by the admin endpoint.
-
-**Why the BCD writeback happens last:** If the Postgres insert fails, we don't want
-to mark BCD as `RQ` because then the subscriber would never be picked up again.
-Postgres goes first, Oracle goes second.
-
----
-
-### `app/pyro_client.py` — HTTP Client for Pyro API
-
-This file makes the actual HTTP calls to Pyro. It handles:
-- Building the request payload
-- Encrypting the body
-- Making the HTTP POST
-- Parsing the response
-- Logging every call to `frc_txn_log`
-
-**`recharge()` function:** Called once per row in the processor. Before the POST, it
-calls `token_manager.get_action_token()` which always refreshes the access token
-first and then generates a fresh action token. This means three API calls happen
-before every recharge: refresh_access_token → generate_action_token → recharge.
-
-**`_parse_pyro_response()` helper:** Pyro responses are parsed as plain JSON first,
-which matches the current environment. Encrypted response parsing remains as a
-fallback for older or different Pyro deployments. Either way, the caller gets a
-dict back.
-
-**`_mask_body()` helper:** Before logging the request body to `frc_txn_log`, this
-replaces sensitive values (`mpin`, `password`) with `***`. The encrypted body is
-never logged — only the plain dict before encryption.
-
----
-
-### `app/processor.py` — Recharge Dispatch
-
-This file runs the recharge loop — it fetches pending rows and sends them to Pyro.
-It runs every 30 minutes.
-
-**For each row:**
-- Calls `pyro_client.recharge()` with the subscriber's details
-- Based on the Pyro status code, decides what to do next:
-  - `2002` → row is registered, waiting for callback. BCD updated to `W`.
-  - Permanent error codes → mark as permanently failed. BCD updated to `ID` or `F`.
-  - Everything else → mark as retry (`E`). BCD only updated to `F` if max
-    retries have been exhausted.
-
-**Retry logic:** `max_retries` defaults to 3. Each time a row is retried, `retry_count`
-is incremented. When `retry_count >= max_retries`, the next failure sets BCD to `F`
-permanently instead of just `E`.
-
----
-
-### `app/status_checker.py` — Fallback Watchdog
-
-This runs every 5 minutes and handles the case where Pyro never sends a callback.
-
-**When does this fire?** Only for rows where:
-- `push_flag = 'P'` (submitted but no result yet)
-- `status_check_eligible_at <= NOW()` (at least 45 seconds since submission — API
-  requirement)
-- Pushed between 2 minutes and 60 minutes ago (the 2-minute minimum ensures we
-  don't check too early; the 60-minute maximum prevents endlessly retrying very old
-  submissions)
-
-**On first check:** Sets BCD to `NR` (No Response) to indicate we're actively polling.
-On subsequent checks, the BCD status stays `NR` until a definitive result is found.
-
-**901 response:** "No transaction found" — this means Pyro's system hasn't processed
-it yet. We set `push_flag = 'E'` so it gets retried on the next status check cycle.
-
----
-
-### `app/callback.py` — Receives Results from Pyro
-
-This defines the FastAPI endpoint `POST /callback/recharge`. When Pyro finishes
-processing a recharge, they POST the result to this URL.
-
-**Critical design rule:** This endpoint always returns HTTP 200, even if something
-goes wrong internally. If we return a non-200 response, Pyro will keep retrying the
-callback, flooding our server.
-
-**Idempotency guard:** If `push_flag` is already `Y` or `F` (terminal state), the
-callback is ignored with a log message. This handles Pyro sending the same callback
-twice.
-
-**Lookup:** Pyro sends `transactionId` in the callback body. We use this to find the
-matching row in `frc_pyro_request_data` via `pyro_trans_id` column.
-
----
-
-### `app/scheduler.py` — Job Scheduler
-
-Uses APScheduler (Advanced Python Scheduler) to run four jobs on a cron-like
-schedule:
-
-| Job | Schedule | What it does |
-|---|---|---|
-| `daily_auth` | Every day at 00:05 | Re-authenticates with Pyro to get fresh sessionToken |
-| `batch_population` | every 1 hour | Reads Oracle + Postgres, inserts pending rows |
-| `recharge_batch` | Every 30 minutes | Processes push_flag N/E rows |
-| `status_check` | Every 5 minutes | Checks on push_flag P rows with no callback |
-
-
-
----
-
-## 6. Database tables explained
-
-### Oracle `CAF_ADMIN.BCD`
-
-This is the master subscriber table. We only READ from it (to find eligible
-subscribers) and WRITE the FRC flow status back to it. We never create or delete
-rows here — Sanchar Mitra manages this table.
-
-**Key columns we care about:**
-
-| Column | What it means |
+| Term | Meaning |
 |---|---|
-| `GSMNUMBER` | The subscriber's mobile number |
-| `CAF_SERIAL_NO` | Unique ID of the subscriber's CAF form |
-| `HLR_FINAL_ACT_DATE` | When the SIM was activated in HLR. Non-null = activated. |
-| `FRC_FLOW_STATUS` | Current FRC processing status. Starts as `NP`. |
-| `FRC_REQID` | Links to our `reqid` in frc_pyro_request_data |
-| `FRC_FLOW_STATUS_UPD_AT` | When we last updated the status |
-| `FRC_FLOW_REMARKS` | Human-readable note about what happened |
+| FRC | First Recharge for a newly activated prepaid subscriber. |
+| Pyro | External API used for recharge, status check, auth, and wallet debit. |
+| BCD | Oracle activation table. Current code uses `CAF_ADMIN.BCD_LASKAR`. |
+| CAF | Customer Application Form. `caf_serial_no` identifies a subscriber application. |
+| GSM number | Subscriber mobile number. |
+| CTOPUP | Dealer/vendor mobile number used for recharge/debit. |
+| MPIN | PIN used for vendor wallet transaction. Must be protected. |
+| Callback | HTTP POST from Pyro with final recharge result. |
+| Status check | Fallback API call made when callback is missing. |
+| Scheduler | Background job runner inside this service. |
+| Adapter | Service-specific class used by the generic debit processor. |
 
-### Postgres `public.frc_pyro_request_data`
+## Architecture
 
-This is our main working table. One row per subscriber per day. The `push_flag`
-column drives the state machine.
+```text
+Oracle DB
+  CAF_ADMIN.BCD_LASKAR
+  CAF_ADMIN.VANITYSALE_FRANCH_DATA
+        |
+        v
+FastAPI service
+        |
+        +--> PostgreSQL
+        |      public.frc_pyro_request_data
+        |      public.frc_txn_log
+        |      public.debit_txn_log
+        |
+        +--> Pyro API
+               /auth-api/authentication
+               /auth-api/refresh-access-token
+               /auth-api/generate-action-token
+               /epin-vendor-api/recharge
+               /epin-vendor-api/transaction-status
+               /erp-stock-api/service-wallet-adjustment
+```
 
-**Key columns:**
+External dependencies:
 
-| Column | What it means |
+| Dependency | Used for |
 |---|---|
-| `reqid` | Auto-generated sequence number. Used as `clientTxnId` sent to Pyro. |
-| `gsmno` | Subscriber mobile number |
-| `caf_serial_no` | Links back to Oracle BCD |
-| `frcamt` | The amount to recharge (from frc_plan_table) |
-| `vendormsisdn` | The ctopup/dealer number used for the recharge |
-| `mpin` | The dealer's MPIN — stored 3DES encrypted |
-| `push_flag` | Current state: N/P/Y/F/E (see table below) |
-| `pyro_trans_id` | Pyro's transaction ID — used to match callbacks |
-| `msg2pyro` | The plain JSON we sent to Pyro (for debugging) |
-| `msg_afterreq` | The decrypted response to our recharge request |
-| `msg_aftertr` | The decrypted callback or status check response |
-| `batch_date` | The calendar date this row was created |
+| Oracle | Activation source data, BCD writeback, FancySale source/writeback. |
+| PostgreSQL | FRC state table and audit logs. |
+| Pyro API | Authentication, recharge, status check, and wallet debit. |
 
-### Postgres `public.frc_txn_log`
+## Main Flows
 
-An append-only audit log. One row is inserted for every HTTP call to Pyro and every
-callback received. Rows are never updated — only inserted. Used for debugging and
-reporting.
+### FRC Batch Population
 
----
+Implemented in `app/batch/populator.py`.
 
-## 7. Status codes and what they mean
+Purpose: create pending FRC request rows.
 
-### `push_flag` in `frc_pyro_request_data`
+Steps:
 
-| Value | Name | Meaning |
-|---|---|---|
-| `N` | Not pushed | Row created by batch, not yet submitted to Pyro |
-| `P` | Pushed | Submitted to Pyro, waiting for callback |
-| `Y` | Success | Recharge confirmed successful |
-| `F` | Failed (permanent) | Error that won't be fixed by retrying |
-| `E` | Error (retry) | Transient error — will be retried automatically |
+1. Read eligible records from Oracle `CAF_ADMIN.BCD_LASKAR`.
+2. Eligibility requires `ACTIVATION_STATUS = 'C'`, `HLR_FINAL_ACT_DATE IS NOT NULL`, `FRC_FLOW_STATUS = 'NP'`, and `FRC_REQID IS NULL`.
+3. Query PostgreSQL `cos_bcd` and `cos_bcd_dkyc` for matching GSM numbers.
+4. Join `ctop_master` for dealer details.
+5. Join `frc_plan_table` for recharge amount.
+6. Encrypt MPIN using the Pyro secret key.
+7. Insert rows into `public.frc_pyro_request_data` with `push_flag = 'N'`.
+8. Update Oracle BCD row to `FRC_FLOW_STATUS = 'RQ'` and `FRC_REQID = reqid`.
 
-### `frc_flow_status` in Oracle BCD
+`RQ` is the first idempotency guard. It prevents future batch runs from picking the same Oracle row again.
 
-| Value | Meaning | Set when |
-|---|---|---|
-| `NP` | Not Processed | Oracle default — we never set this |
-| `RQ` | Request Queued | Batch populator inserted the Postgres row |
-| `W` | Waiting | Recharge submitted to Pyro, awaiting callback |
-| `NR` | No Response | No callback received; status check initiated |
-| `P` | Processed | Recharge confirmed successful |
-| `ID` | Invalid Data | Permanent data failure (wrong number/plan/MPIN) |
-| `F` | Failed | General failure after exhausting retries |
+### FRC Recharge Dispatch
 
-### Pyro API status codes
+Implemented in `app/processor.py` and `app/pyro_client.py`.
 
-| Code | Meaning | What we do |
-|---|---|---|
-| `2002` | Request Registered | Set push_flag=P, BCD=W, wait for callback |
-| `2000` | Success | Set push_flag=Y, BCD=P |
-| `406` | Account suspended | Permanent failure: push_flag=F, BCD=ID |
-| `500` | Pyro internal error | Retry: push_flag=E |
-| `506` | Invalid token | Re-authenticate and retry |
-| `5006` | Number not found | Permanent failure: push_flag=F, BCD=ID |
-| `5007` | Invalid source number | Permanent failure: push_flag=F, BCD=ID |
-| `5011` | Wrong denomination | Permanent failure: push_flag=F, BCD=ID |
-| `5012` | Invalid MPIN | Permanent failure: push_flag=F, BCD=ID |
-| `901` | No transaction found | Not yet processed — retry status check |
-| `902` | Transaction failed | Permanent failure: push_flag=F, BCD=F |
+Purpose: send pending FRC rows to Pyro.
 
----
+Steps:
 
-## 8. Setting up from scratch
+1. Fetch rows where `push_flag IN ('N', 'E')`.
+2. Decrypt stored MPIN.
+3. Generate a fresh Pyro action token.
+4. Build recharge payload with dealer number, subscriber number, amount, client transaction ID, and MPIN.
+5. Encrypt the payload using 3DES.
+6. POST to `/epin-vendor-api/recharge`.
+7. Write an audit row to `frc_txn_log`.
+8. Update PostgreSQL and Oracle according to Pyro response.
 
-### Prerequisites
+Important outcomes:
 
-You need the following installed on the server:
+| Pyro status | Meaning | PostgreSQL | Oracle |
+|---|---|---|---|
+| `2002` | Recharge registered | `push_flag = 'P'` | `FRC_FLOW_STATUS = 'W'` |
+| `405` | Dealer balance insufficient | `push_flag = 'E'` | Not final yet |
+| `506` | Invalid token | `push_flag = 'E'`, re-auth, abort current batch | Not final yet |
+| Permanent error | Non-retryable failure | `push_flag = 'F'` | `ID` or `F` |
+| Transient error | Retry until max retry limit | `E` or `F` | `F` after retries exhausted |
 
-- **Docker** — the container runtime
-- **Docker Compose** — the tool to run multiple containers together
-- **Your SSL certificate files** — for HTTPS on `mitra.bsnl.co.in`
-- Network access to both Oracle DB and PostgreSQL DB from the server
-- Network access to the Pyro API server
+### FRC Callback
 
-### Step 1 — Get the code onto the server
+Implemented in `app/callback.py`.
 
-Copy the entire `frc_recharge_service/` folder to your server. It should look like:
+Pyro posts final recharge result to:
 
-```
-/opt/frc_recharge_service/        ← suggested location
-├── main.py
-├── Dockerfile
-├── docker-compose.yml
-├── requirements.txt
-├── .env                           ← you will create this
-├── .env.example
-├── app/
-├── sql/
-└── nginx/
+```text
+POST /callback/recharge
 ```
 
-### Step 2 — Create the PostgreSQL tables
+If deployed behind `/smpyro`, the public callback URL is typically:
 
-Connect to your PostgreSQL database and run the SQL file:
-
-```bash
-psql -h YOUR_PG_HOST -U YOUR_PG_USER -d YOUR_PG_DATABASE -f sql/01_create_tables.sql
+```text
+https://your-domain/smpyro/callback/recharge
 ```
 
-This creates two tables: `frc_pyro_request_data` and `frc_txn_log`. It is safe to
-run multiple times — the `IF NOT EXISTS` clause prevents errors.
+Steps:
 
-### Step 3 — Create the `.env` file
+1. Parse callback JSON.
+2. Read `data.transactionId`.
+3. Find matching `frc_pyro_request_data` row by `pyro_trans_id`.
+4. Ignore callback if the row is already terminal (`Y` or `F`).
+5. Insert audit event into `frc_txn_log`.
+6. On success, mark PostgreSQL `Y` and Oracle `P`.
+7. On failure, mark PostgreSQL `F` and Oracle `ID` or `F`.
 
-```bash
-cd /opt/frc_recharge_service
-cp .env.example .env
-nano .env          # or use any text editor
-```
+### FRC Status Check
 
-Fill in every value. See the `.env.example` file for the full list with descriptions.
-The most important ones:
+Implemented in `app/status_checker.py`.
+
+Purpose: recover rows where Pyro accepted the recharge but callback did not arrive.
+
+It checks rows with `push_flag = 'P'` where `push_date` is between 2 and 60 minutes old.
+
+Outcomes:
+
+| Pyro status | Action |
+|---|---|
+| `2000` | Mark success in PostgreSQL and Oracle. |
+| `902` | Mark final failure. |
+| `901` | Keep waiting. |
+| Other | Mark retry/failure based on current logic. |
+
+### FRC Stuck Cleanup
+
+Implemented in `app/cleanup/frc_cleanup.py`.
+
+Rows older than the status-check window can remain stuck at `push_flag = 'P'`. The cleanup job marks very old `P` rows as failed. Default threshold is `FRC_STUCK_MINUTES = 75`.
+
+### FancySale Debit
+
+Implemented in `app/debit/processor.py`, `app/debit/pyro_client.py`, and `app/debit/services/fancysale.py`.
+
+Steps:
+
+1. Read eligible rows from Oracle `CAF_ADMIN.VANITYSALE_FRANCH_DATA`.
+2. Eligible `CAF_ENTRY_DONE` values are `N`, `QM`, and `QB`.
+3. Claim rows by setting `CAF_ENTRY_DONE = 'P'`.
+4. Decrypt MPIN in Oracle using `CAF_ADMIN.F_DECRYPT(MPIN)`.
+5. Validate MPIN length.
+6. Build and encrypt wallet-adjustment payload.
+7. POST to `/erp-stock-api/service-wallet-adjustment`.
+8. If Pyro returns `statusCode = 200` and `status = SUCCESS`, mark Oracle row `Y`.
+9. Otherwise mark Oracle row `R`.
+10. Insert audit row into `public.debit_txn_log`.
+
+### SimSwap and ESIM
+
+Files exist, but adapters are stubs:
+
+- `app/debit/services/simswap.py`
+- `app/debit/services/esim.py`
+
+Keep them disabled until implemented:
 
 ```env
-PYRO_BASE_URL=https://ACTUAL_IP:ACTUAL_PORT
-PYRO_API_KEY=the_key_pyro_gave_you
-PYRO_LOGIN_ID=the_sanchar_mitra_msisdn
-PYRO_PASSWORD=the_password_for_auth_api
-PYRO_SECRET_KEY=the_3des_secret_from_pyro
+SIMSWAP_ENABLED=false
+ESIM_ENABLED=false
+```
 
-ORACLE_DSN=oracle_host:1521/service_name
+## Project Structure
+
+```text
+.
+|-- main.py                         FastAPI entrypoint
+|-- requirements.txt                Python dependencies
+|-- Dockerfile                      Container build file
+|-- docker-compose.yml              Container runtime config
+|-- frc.conf                        Reverse proxy config sample
+|-- .env.example                    Environment template
+|-- app/
+|   |-- config.py                   Reads settings
+|   |-- encryption.py               3DES helpers
+|   |-- scheduler.py                Scheduled jobs
+|   |-- processor.py                FRC recharge processor
+|   |-- pyro_client.py              FRC Pyro client
+|   |-- status_checker.py           FRC status check fallback
+|   |-- callback.py                 Pyro callback endpoint
+|   |-- auth/token_manager.py       Pyro token manager
+|   |-- batch/populator.py          FRC population job
+|   |-- cleanup/frc_cleanup.py      FRC stuck cleanup
+|   |-- db/oracle.py                Oracle pool and BCD operations
+|   |-- db/postgres.py              PostgreSQL pool and FRC operations
+|   |-- db/debit_log.py             Debit audit log writes
+|   |-- debit/router.py             Debit/admin endpoints
+|   |-- debit/processor.py          Generic debit processor
+|   |-- debit/pyro_client.py        Debit Pyro client
+|   |-- debit/token_managers.py     Debit token managers
+|   |-- debit/services/             Debit adapters
+|-- sql/create_tables.sql           FRC tables
+|-- sql/debit_txn_log_table.sql     Debit audit table
+|-- test_fetch.py                   Manual/test script
+|-- test_single_recharge.py         Manual/test script
+|-- test_token.py                   Manual/test script
+```
+
+Top-level `batch/` and `recharge/` packages appear to be legacy or duplicate modules. The active app imports from `app/`.
+
+## File Guide
+
+| File | Purpose |
+|---|---|
+| `main.py` | Creates FastAPI app, opens DB pools, authenticates Pyro, starts scheduler, registers routers. |
+| `app/config.py` | Defines all environment-driven settings. |
+| `app/encryption.py` | Encrypts/decrypts 3DES payloads compatible with Pyro. |
+| `app/auth/token_manager.py` | Manages session, access, and action tokens. |
+| `app/scheduler.py` | Defines all APScheduler jobs. |
+| `app/db/oracle.py` | Oracle connection pool, BCD fetch, and BCD status updates. |
+| `app/db/postgres.py` | PostgreSQL connection pool, FRC state table operations, FRC audit logging. |
+| `app/batch/populator.py` | Creates FRC request rows from Oracle and PostgreSQL source data. |
+| `app/processor.py` | Sends FRC recharge requests and handles retry/failure logic. |
+| `app/pyro_client.py` | Calls Pyro FRC recharge and status APIs. |
+| `app/callback.py` | Receives Pyro recharge callbacks. |
+| `app/status_checker.py` | Polls Pyro for transactions missing callbacks. |
+| `app/cleanup/frc_cleanup.py` | Marks old stuck FRC rows as failed. |
+| `app/debit/router.py` | Exposes debit status and manual trigger endpoints. |
+| `app/debit/processor.py` | Generic debit processing loop. |
+| `app/debit/pyro_client.py` | Calls Pyro wallet-adjustment API. |
+| `app/debit/services/fancysale.py` | FancySale Oracle mapping and writeback logic. |
+| `app/debit/services/registry.py` | Maps service names to adapters. |
+
+## Database Tables
+
+### Oracle
+
+| Table/function | Purpose |
+|---|---|
+| `CAF_ADMIN.BCD_LASKAR` | FRC activation source and status writeback. |
+| `CAF_ADMIN.VANITYSALE_FRANCH_DATA` | FancySale debit source and status writeback. |
+| `CAF_ADMIN.F_DECRYPT` | Decrypts FancySale MPIN in Oracle query. |
+
+### PostgreSQL Source Tables Read by FRC
+
+| Table | Purpose |
+|---|---|
+| `public.cos_bcd` | EKYC FRC source data. |
+| `public.cos_bcd_dkyc` | DKYC FRC source data. |
+| `public.ctop_master` | Dealer/vendor information. |
+| `public.frc_plan_table` | FRC plan and amount mapping. |
+
+### PostgreSQL Tables Created by This Repository
+
+| Table | Script | Purpose |
+|---|---|---|
+| `public.frc_pyro_request_data` | `sql/create_tables.sql` | Main FRC control/state table. |
+| `public.frc_txn_log` | `sql/create_tables.sql` | FRC API audit log. |
+| `public.debit_txn_log` | `sql/debit_txn_log_table.sql` | Debit API audit log. |
+
+## Status Flags
+
+### FRC `push_flag`
+
+| Flag | Meaning |
+|---|---|
+| `N` | New, ready to send to Pyro. |
+| `P` | Pushed to Pyro, waiting for callback/status result. |
+| `Y` | Success. |
+| `F` | Final failure. |
+| `E` | Retryable error. |
+
+### Oracle BCD `FRC_FLOW_STATUS`
+
+| Value | Meaning |
+|---|---|
+| `NP` | Not processed; eligible for pickup. |
+| `RQ` | Request queued. |
+| `W` | Waiting for callback. |
+| `NR` | No response; status check started. |
+| `P` | Processed successfully. |
+| `ID` | Invalid data failure. |
+| `F` | General failure. |
+
+### FancySale `CAF_ENTRY_DONE`
+
+| Value | Meaning |
+|---|---|
+| `N` | New/eligible. |
+| `QM` | MPIN issue corrected; eligible again. |
+| `QB` | Balance issue corrected; eligible again. |
+| `P` | Processing. |
+| `Y` | Success. |
+| `R` | Rejected/failed. |
+
+## Configuration
+
+Configuration is loaded from environment variables and `.env` through `pydantic-settings`.
+
+Create a local file:
+
+```powershell
+Copy-Item .env.example .env
+```
+
+Required FRC Pyro settings:
+
+```env
+PYRO_BASE_URL=https://host:port
+PYRO_API_KEY=...
+PYRO_LOGIN_ID=...
+PYRO_PASSWORD=...
+PYRO_SECRET_KEY=...
+```
+
+Required Oracle settings:
+
+```env
 ORACLE_USER=CAF_ADMIN
-ORACLE_PASSWORD=oracle_password
-
-PG_HOST=postgres_host
-PG_DATABASE=your_database_name
-PG_USER=your_postgres_user
-PG_PASSWORD=your_postgres_password
-
-CALLBACK_BASE_URL=https://mitra.bsnl.co.in/smpyro
+ORACLE_PASSWORD=...
+ORACLE_DSN=host:1521/service_name
 ```
 
-### Step 4 — Place SSL certificates
+Required PostgreSQL settings:
+
+```env
+PG_HOST=localhost
+PG_PORT=5432
+PG_DATABASE=...
+PG_USER=...
+PG_PASSWORD=...
+PG_MIN_CONN=2
+PG_MAX_CONN=10
+```
+
+Scheduler and processing settings:
+
+```env
+CALLBACK_BASE_URL=https://your-domain/smpyro
+ROOT_PATH=/smpyro
+ADMIN_API_KEY=change_this_long_random_admin_key
+CALLBACK_SECRET=
+ENABLE_SCHEDULER=true
+BATCH_POPULATION_INTERVAL_MINUTES=60
+RUN_BATCH_ON_STARTUP=false
+RUN_RECHARGE_ON_STARTUP=false
+RUN_DEBIT_ON_STARTUP=false
+RUN_CLEANUP_ON_STARTUP=true
+ORACLE_BATCH_FETCH_SIZE=500
+RECHARGE_BATCH_SIZE=500
+STATUS_CHECK_MAX_ATTEMPTS=5
+FRC_STUCK_MINUTES=75
+FRC_CLAIM_TIMEOUT_MINUTES=15
+```
+
+FancySale settings:
+
+```env
+FANCYSALE_API_KEY=...
+FANCYSALE_LOGIN_ID=...
+FANCYSALE_PASSWORD=...
+FANCYSALE_SECRET_KEY=...
+FANCYSALE_ENABLED=true
+FANCYSALE_BATCH_SIZE=200
+FANCYSALE_INTERVAL_MINUTES=30
+FANCYSALE_STUCK_MINUTES=10
+```
+
+Keep unimplemented services disabled:
+
+```env
+SIMSWAP_ENABLED=false
+ESIM_ENABLED=false
+```
+
+Note: `.env.example` is currently incomplete for debit settings. See `issues.md`.
+
+## Local Setup
+
+Prerequisites:
+
+- Python 3.12 recommended.
+- Oracle DB access.
+- PostgreSQL DB access.
+- Pyro API access.
+- Oracle client/network support for the `oracledb` package.
+
+Create virtual environment:
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
+pip install -r requirements.txt
+```
+
+Prepare PostgreSQL tables:
 
 ```bash
-mkdir -p /opt/frc_recharge_service/nginx/ssl
-
-# Copy your certificate files here:
-cp /path/to/mitra.bsnl.co.in.crt nginx/ssl/
-cp /path/to/mitra.bsnl.co.in.key nginx/ssl/
+psql -h <host> -U <user> -d <database> -f sql/create_tables.sql
+psql -h <host> -U <user> -d <database> -f sql/debit_txn_log_table.sql
 ```
 
-The certificate file (`crt`) should contain the full chain — your domain certificate
-plus any intermediate certificates, in that order.
+Run locally:
 
-### Step 5 — Tell Pyro your callback URL
-
-Contact Pyro and give them this URL:
-
-```
-https://mitra.bsnl.co.in/smpyro/callback/recharge
+```powershell
+uvicorn main:app --host 127.0.0.1 --port 8000 --proxy-headers --forwarded-allow-ips "*"
 ```
 
-Pyro will POST recharge results to this URL after each transaction completes.
+For local testing without background jobs:
 
----
-
-## 9. Docker and Docker Compose — what they are and how to use them
-
-### What is Docker?
-
-Think of Docker as a way to package your application along with everything it needs
-(Python, all libraries, system tools) into a single self-contained unit called a
-**container**. This container runs identically on any server — no "it works on my
-machine but not on yours" problems.
-
-A **Docker image** is like a blueprint (read-only template). A **container** is a
-running instance of that image. You can run many containers from one image.
-
-A **Dockerfile** is a text file with instructions to build the image — like a recipe.
-
-### What is Docker Compose?
-
-Our application needs two containers running together:
-1. The FastAPI application container
-2. An Nginx web server container (handles SSL and routes traffic)
-
-Docker Compose lets you define and start both containers with a single command using
-a configuration file called `docker-compose.yml`.
-
-### How our Dockerfile works
-
-```dockerfile
-# Stage 1: Builder
-# Uses a Python 3.11 image to install all Python packages
-FROM python:3.11-slim AS builder
-WORKDIR /app
-COPY requirements.txt .
-RUN pip install --no-cache-dir --prefix=/install -r requirements.txt
-
-# Stage 2: Runtime
-# Starts fresh with a minimal image — only copies what's needed
-FROM python:3.11-slim
-
-# Create a non-root user for security
-# Running as root inside a container is a security risk
-RUN groupadd -r appuser && useradd -r -g appuser appuser
-
-WORKDIR /app
-
-# Copy installed packages from the builder stage
-COPY --from=builder /install /usr/local
-
-# Copy application code, owned by our non-root user
-COPY --chown=appuser:appuser . .
-
-USER appuser
-
-EXPOSE 8000
-
-# Command to start the application
-CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000",
-     "--workers", "1", "--proxy-headers", "--forwarded-allow-ips", "*"]
+```env
+ENABLE_SCHEDULER=false
 ```
 
-**Why two stages?** The builder stage installs packages (which requires build tools
-and creates many temporary files). By starting fresh in stage 2 and only copying
-the installed packages, the final image is much smaller and has fewer security
-vulnerabilities.
+## Docker
 
-**Why `--workers 1`?** Our application uses APScheduler to run background jobs.
-If we ran multiple workers (processes), each worker would start its own scheduler
-and the batch job would run multiple times simultaneously, causing duplicate rows.
-
-**Why `--proxy-headers`?** Our app sits behind Nginx. Nginx adds headers like
-`X-Forwarded-For` (the real client IP) and `X-Forwarded-Proto` (https). This flag
-tells Uvicorn to trust and use those headers.
-
-### How our `docker-compose.yml` works
-
-```yaml
-services:
-  frc-recharge:          # Our FastAPI application
-    build: .             # Build the image using our Dockerfile
-    env_file: .env       # Load all environment variables from .env
-    expose:
-      - "8000"           # Port 8000 is only accessible within Docker network
-                         # NOT exposed to the internet directly
-    networks:
-      - frc_net          # Both services share this internal network
-
-  nginx:                 # The web server / reverse proxy
-    image: nginx:1.25-alpine    # Use official Nginx image (pre-built, no Dockerfile needed)
-    ports:
-      - "80:80"          # Map host port 80 to container port 80 (HTTP)
-      - "443:443"        # Map host port 443 to container port 443 (HTTPS)
-    volumes:
-      - ./nginx/conf.d:/etc/nginx/conf.d:ro   # Mount our nginx config (read-only)
-      - ./nginx/ssl:/etc/nginx/ssl:ro         # Mount SSL certs (read-only)
-    depends_on:
-      frc-recharge:
-        condition: service_healthy  # Nginx only starts when our app is healthy
-    networks:
-      - frc_net
-```
-
-**How traffic flows:**
-
-```
-Internet
-    │
-    │ HTTPS port 443
-    ▼
-Nginx container
-    │ /smpyro/ prefix
-    │ proxies to frc-recharge:8000
-    ▼
-FastAPI container (port 8000)
-    │
-    ├── Reads/writes PostgreSQL
-    └── Reads/writes Oracle
-```
-
-Nginx handles the SSL certificate (encrypts traffic between browser and server).
-The internal connection from Nginx to FastAPI is plain HTTP — it's all inside the
-same server so that's fine.
-
----
-
-## 10. Step-by-step deployment using Docker Compose
-
-### First time deployment
-
-**Step 1 — Go to the project directory:**
-```bash
-cd /opt/frc_recharge_service
-```
-
-**Step 2 — Verify your `.env` file exists and is filled in:**
-```bash
-cat .env
-# Make sure all values are filled — nothing should say 'your_...'
-```
-
-**Step 3 — Verify SSL certificates are in place:**
-```bash
-ls -la nginx/ssl/
-# You should see: mitra.bsnl.co.in.crt and mitra.bsnl.co.in.key
-```
-
-**Step 4 — Build the Docker image:**
-
-This downloads the base Python image and installs all our dependencies. It only
-needs to run when `requirements.txt` or `Dockerfile` changes.
+Build and start:
 
 ```bash
 docker compose build
-```
-
-You will see output showing each step of the Dockerfile being executed. This can
-take a few minutes the first time.
-
-**Step 5 — Start the containers:**
-```bash
 docker compose up -d
 ```
 
-The `-d` flag means "detached" — containers run in the background. Without it,
-the logs would stream to your terminal and stopping the terminal would stop the
-containers.
+The current compose file maps service port `8000` to host port `8010`:
 
-**Step 6 — Check that containers are running:**
-```bash
-docker compose ps
+```text
+http://localhost:8010/health
 ```
 
-Expected output:
-```
-NAME                  STATUS                   PORTS
-frc_recharge_service  Up 30 seconds (healthy)
-frc_nginx             Up 5 seconds             0.0.0.0:80->80/tcp, 0.0.0.0:443->443/tcp
-```
-
-The `(healthy)` status means Docker's health check (`GET /health`) is passing.
-
-**Step 7 — Check the logs:**
-```bash
-docker compose logs frc-recharge
-```
-
-You should see startup messages like:
-```
-Starting up...
-Oracle pool initialised
-Postgres pool initialised
-Pyro authentication successful — user: BSNL1
-Scheduler started — batch_pop: 07:00 | recharge: */30min | ...
-FRC Pyro Recharge Service — ready
-```
-
-If authentication fails, you'll see an error here. Check your `PYRO_*` values in `.env`.
-
-**Step 8 — Test the health endpoint:**
-```bash
-curl https://mitra.bsnl.co.in/smpyro/health
-# Expected: {"status":"ok"}
-```
-
-**Step 9 — Manually trigger the batch population to test:**
-```bash
-curl -X POST https://mitra.bsnl.co.in/smpyro/admin/trigger-batch-population
-```
-
-Expected response:
-```json
-{
-  "triggered": true,
-  "summary": {
-    "batch_date": "2025-05-04",
-    "oracle_fetched": 45,
-    "pg_frc_eligible": 38,
-    "inserted": 38,
-    "bcd_rq_updated": 38,
-    ...
-  }
-}
-```
-
-**Step 10 — Manually trigger recharge dispatch:**
-```bash
-curl -X POST https://mitra.bsnl.co.in/smpyro/admin/trigger-recharge
-```
-
----
-
-### Updating the application (after code changes)
-
-When you change any Python file:
+View logs:
 
 ```bash
-cd /opt/frc_recharge_service
-
-# 1. Rebuild the image with updated code
-docker compose build frc-recharge
-
-# 2. Restart the service with the new image (zero downtime for nginx)
-docker compose up -d frc-recharge
+docker compose logs -f frc-recharge
 ```
 
-Docker Compose will stop the old container and start a new one with the updated image.
-Nginx stays running during this process.
-
-### Restarting without rebuilding
-
-If you only changed `.env` settings (not code):
-
-```bash
-docker compose up -d frc-recharge
-# Docker Compose detects no image change and just restarts with new env
-```
-
-### Stopping the service
+Stop:
 
 ```bash
 docker compose down
 ```
 
-This stops and removes the containers. The Docker image stays so next `up` is fast.
+The Dockerfile uses one Uvicorn worker. This is intentional because the scheduler runs inside the app process. Multiple workers would start multiple schedulers.
 
-### Stopping without removing containers
+## API Endpoints
 
-```bash
-docker compose stop
-# Later: docker compose start
-```
+| Method | Path | Purpose |
+|---|---|---|
+| GET | `/health` | Health check. |
+| GET | `/token-status` | FRC token status. |
+| GET | `/debit/status` | Debit token and service status. |
+| POST | `/callback/recharge` | Pyro callback endpoint. |
+| POST | `/admin/trigger-batch-population` | Run FRC population now. |
+| POST | `/admin/trigger-recharge` | Run FRC recharge dispatch now. |
+| POST | `/admin/trigger-status-check` | Run FRC status checker now. |
+| POST | `/admin/trigger-frc-stuck-cleanup` | Run FRC stuck cleanup now. |
+| POST | `/admin/trigger-debit/{service_type}` | Run one debit service now, e.g. `FANCYSALE`. |
+| POST | `/admin/reset-stuck-debit/{service_type}` | Reset stuck debit rows. |
 
----
+If deployed under `/smpyro`, public paths usually become `/smpyro/health`, `/smpyro/callback/recharge`, and `/smpyro/docs`.
 
-## 11. Verifying everything works
+## Scheduler Jobs
 
-### Check service health
-```bash
-curl https://mitra.bsnl.co.in/smpyro/health
-# {"status":"ok"}
-```
+Actual schedule in `app/scheduler.py`:
 
-### Check Pyro token status
-```bash
-curl https://mitra.bsnl.co.in/smpyro/token-status
-# {"session_token_present":true,"access_token_present":true,"access_expires_in_s":847}
-```
-
-If `session_token_present` is `false`, authentication failed. Check PYRO_* settings.
-
-### Check Swagger docs (interactive API explorer)
-Open in browser: `https://mitra.bsnl.co.in/smpyro/docs`
-
-This shows all available endpoints and lets you trigger them directly from the browser.
-
-### Verify batch population ran
-```sql
--- In PostgreSQL:
-SELECT push_flag, COUNT(*) 
-FROM public.frc_pyro_request_data 
-WHERE batch_date = CURRENT_DATE
-GROUP BY push_flag;
-```
-
-Expected after a successful batch run: rows with `push_flag = 'N'` (pending recharge).
-
-### Verify BCD was updated in Oracle
-```sql
--- In Oracle:
-SELECT FRC_FLOW_STATUS, COUNT(*) 
-FROM CAF_ADMIN.BCD 
-WHERE FRC_FLOW_STATUS != 'NP'
-GROUP BY FRC_FLOW_STATUS;
-```
-
-You should see `RQ` counts matching the Postgres insert count.
-
-### Monitor live logs
-```bash
-# Follow logs in real time
-docker compose logs -f frc-recharge
-
-# Last 100 lines
-docker compose logs --tail=100 frc-recharge
-
-# Both containers
-docker compose logs -f
-```
-
-### Check transaction log for a specific subscriber
-```sql
--- In PostgreSQL:
-SELECT api_stage, pyro_status_code, is_success, duration_ms, logged_at
-FROM public.frc_txn_log
-WHERE gsmno = '9XXXXXXXXX'
-ORDER BY logged_at;
-```
-
----
-
-## 12. Day-to-day operations
-
-### Checking yesterday's recharge results
-
-```sql
-SELECT 
-    push_flag,
-    COUNT(*) as count
-FROM public.frc_pyro_request_data
-WHERE batch_date = CURRENT_DATE - 1
-GROUP BY push_flag;
-```
-
-| push_flag | Meaning |
+| Job | Schedule |
 |---|---|
-| `Y` | Successfully recharged |
-| `F` | Failed permanently — check push_remarks |
-| `E` | Failed with retry — will be picked up today |
-| `P` | Submitted to Pyro — waiting for callback (unusual if still P next day) |
+| FRC daily auth | Every day at 00:05. |
+| FRC batch population | Every `BATCH_POPULATION_INTERVAL_MINUTES`; startup run controlled by `RUN_BATCH_ON_STARTUP`. |
+| FRC recharge dispatch | Every 30 minutes; startup run controlled by `RUN_RECHARGE_ON_STARTUP`. |
+| FRC status check | Every 5 minutes. |
+| Debit batch jobs | Every `FANCYSALE_INTERVAL_MINUTES`; startup run controlled by `RUN_DEBIT_ON_STARTUP`. |
+| Stuck cleanup | Every 15 minutes; startup run controlled by `RUN_CLEANUP_ON_STARTUP`. |
+| Debit daily auth | Every day at 00:10. |
 
-### Finding failed recharges
+Important: production defaults should keep money-moving startup runs disabled.
+
+## Operations
+
+Health check:
+
+```bash
+curl http://localhost:8010/health
+```
+
+Check FRC token status:
+
+```bash
+curl http://localhost:8010/token-status
+```
+
+Check debit status:
+
+```bash
+curl http://localhost:8010/debit/status
+```
+
+Run FRC population manually:
+
+```bash
+curl -X POST http://localhost:8010/admin/trigger-batch-population -H "X-Admin-API-Key: $ADMIN_API_KEY"
+```
+
+Run FRC recharge manually:
+
+```bash
+curl -X POST http://localhost:8010/admin/trigger-recharge -H "X-Admin-API-Key: $ADMIN_API_KEY"
+```
+
+Run FRC status check manually:
+
+```bash
+curl -X POST http://localhost:8010/admin/trigger-status-check -H "X-Admin-API-Key: $ADMIN_API_KEY"
+```
+
+Run FancySale debit manually:
+
+```bash
+curl -X POST http://localhost:8010/admin/trigger-debit/FANCYSALE -H "X-Admin-API-Key: $ADMIN_API_KEY"
+```
+
+Check today's FRC rows:
 
 ```sql
-SELECT reqid, gsmno, caf_serial_no, frcamt, push_remarks, last_error_msg, batch_date
+SELECT push_flag, COUNT(*)
+FROM public.frc_pyro_request_data
+WHERE batch_date = CURRENT_DATE
+GROUP BY push_flag
+ORDER BY push_flag;
+```
+
+Find failed FRC rows:
+
+```sql
+SELECT reqid, caf_serial_no, gsmno, push_remarks, last_error_msg, pyro_final_statuscode, updated_ts
 FROM public.frc_pyro_request_data
 WHERE push_flag = 'F'
-ORDER BY batch_date DESC, reqid DESC;
+ORDER BY updated_ts DESC
+LIMIT 50;
 ```
 
-### Manually retrying a failed row
-
-If a row is stuck at `F` due to a correctable error, reset it to `N`:
+View FRC API history for one request:
 
 ```sql
--- In PostgreSQL:
-UPDATE public.frc_pyro_request_data
-SET push_flag = 'N', retry_count = 0, push_remarks = 'Manual retry'
-WHERE reqid = YOUR_REQID;
-
--- Also reset BCD in Oracle:
-UPDATE CAF_ADMIN.BCD
-SET FRC_FLOW_STATUS = 'RQ', FRC_FLOW_REMARKS = 'Manual retry'
-WHERE CAF_SERIAL_NO = 'YOUR_CAF_SERIAL_NO';
-```
-
-Then trigger recharge:
-```bash
-curl -X POST https://mitra.bsnl.co.in/smpyro/admin/trigger-recharge
-```
-
-### Viewing the API call history for a recharge
-
-```sql
-SELECT 
-    api_stage, 
-    pyro_status_code, 
-    pyro_status_text,
-    is_success,
-    duration_ms,
-    error_detail,
-    logged_at
+SELECT api_stage, pyro_status_code, pyro_status_text, is_success, duration_ms, logged_at
 FROM public.frc_txn_log
-WHERE frc_reqid = YOUR_REQID
+WHERE frc_reqid = <reqid>
 ORDER BY logged_at;
 ```
 
-### Checking if the batch population is overdue
-
-The batch runs at 07:00. If it's 09:00 and no rows were inserted today:
+View FancySale debit logs:
 
 ```sql
-SELECT COUNT(*) FROM public.frc_pyro_request_data WHERE batch_date = CURRENT_DATE;
--- If 0: batch may have failed
+SELECT service_type, oracle_ref_id, pyro_status_code, pyro_status_text, is_success, created_at
+FROM public.debit_txn_log
+WHERE service_type = 'FANCYSALE'
+ORDER BY created_at DESC
+LIMIT 50;
 ```
+
+## Troubleshooting
+
+### Service Does Not Start
 
 Check logs:
-```bash
-docker compose logs frc-recharge | grep "batch_population"
-```
-
-Manually trigger if needed:
-```bash
-curl -X POST https://mitra.bsnl.co.in/smpyro/admin/trigger-batch-population
-```
-
----
-
-## 13. Troubleshooting common problems
-
-### Container won't start
 
 ```bash
 docker compose logs frc-recharge
 ```
 
-**"Cannot connect to Oracle"** — Check `ORACLE_DSN`, `ORACLE_USER`, `ORACLE_PASSWORD` in `.env`.
-Make sure the Oracle server is reachable from the Docker container.
+Common causes:
 
-**"Cannot connect to Postgres"** — Check `PG_HOST`, `PG_DATABASE`, `PG_USER`, `PG_PASSWORD`.
+| Symptom | Likely cause |
+|---|---|
+| Settings validation error | Missing required `.env` variable. |
+| Oracle pool error | Bad `ORACLE_DSN`, credentials, network, or Oracle client issue. |
+| PostgreSQL pool error | Bad Postgres host/database/user/password. |
+| Pyro auth failed | Bad Pyro URL/API key/login/password/secret. |
 
-**"Pyro authentication failed"** — Check `PYRO_BASE_URL`, `PYRO_API_KEY`, `PYRO_LOGIN_ID`,
-`PYRO_PASSWORD`, `PYRO_SECRET_KEY`.
+### No FRC Rows Are Inserted
 
-### Nginx returns 502 Bad Gateway
+Check Oracle eligibility:
 
-This means Nginx is running but cannot reach the FastAPI container.
-
-```bash
-# Check FastAPI container is healthy
-docker compose ps
-
-# If not healthy, check its logs
-docker compose logs frc-recharge
-```
-
-### SSL certificate errors
-
-```bash
-# Check certs are in place
-ls -la nginx/ssl/
-
-# Check nginx is reading them
-docker compose logs nginx
-```
-
-Common cause: certificate file contains only the domain cert, not the full chain.
-The `.crt` file should contain your domain cert followed by intermediate certs.
-
-### Batch inserted 0 rows but Oracle has eligible records
-
-1. Check that `cos_bcd` has matching GSM numbers with all 5 FRC fields non-null:
 ```sql
-SELECT COUNT(*) FROM public.cos_bcd
+SELECT COUNT(*)
+FROM CAF_ADMIN.BCD_LASKAR
+WHERE ACTIVATION_STATUS = 'C'
+  AND HLR_FINAL_ACT_DATE IS NOT NULL
+  AND FRC_FLOW_STATUS = 'NP'
+  AND FRC_REQID IS NULL;
+```
+
+Check PostgreSQL source data:
+
+```sql
+SELECT COUNT(*)
+FROM public.cos_bcd
 WHERE frc_plan_name IS NOT NULL
   AND frc_plan_code IS NOT NULL
   AND frc_category_code IS NOT NULL
@@ -1154,194 +639,79 @@ WHERE frc_plan_name IS NOT NULL
   AND frc_ctopup_number_mpin IS NOT NULL;
 ```
 
-2. Check that `ctop_master` has entries matching `frc_ctopup_number`:
+If Oracle has rows but Postgres insert count is zero, check `ctop_master` and `frc_plan_table` joins.
+
+### Recharge Rows Stay in `P`
+
+Possible causes:
+
+- Pyro did not call the callback URL.
+- Callback URL is not publicly reachable.
+- `pyro_trans_id` does not match callback transaction ID.
+- Status checker is failing.
+- Row is older than status-check window and needs stuck cleanup.
+
+Query:
+
 ```sql
-SELECT cb.frc_ctopup_number, cm.ctopupno 
-FROM public.cos_bcd cb
-LEFT JOIN public.ctop_master cm ON cm.ctopupno = cb.frc_ctopup_number
-WHERE cm.ctopupno IS NULL AND cb.frc_ctopup_number IS NOT NULL
-LIMIT 10;
+SELECT reqid, caf_serial_no, gsmno, pyro_trans_id, push_date, status_check_count, last_status_check_at
+FROM public.frc_pyro_request_data
+WHERE push_flag = 'P'
+ORDER BY push_date;
 ```
 
-3. Check `frc_plan_table` has entries matching `frc_plan_code`:
-```sql
-SELECT cb.frc_plan_code, fp.plan_code
-FROM public.cos_bcd cb
-LEFT JOIN public.frc_plan_table fp ON fp.plan_code = cb.frc_plan_code
-WHERE fp.plan_code IS NULL AND cb.frc_plan_code IS NOT NULL
-LIMIT 10;
-```
+### FancySale Rows Stay in `P`
 
-### Recharge submitted but no callback received
+Use the stuck reset endpoint carefully:
 
-Check status checker logs:
 ```bash
-docker compose logs frc-recharge | grep "STATUS_CHECK"
+curl -X POST "http://localhost:8010/admin/reset-stuck-debit/FANCYSALE?stuck_minutes=10"
 ```
 
-Check the transaction log:
-```sql
-SELECT * FROM public.frc_txn_log
-WHERE api_stage = 'STATUS_CHECK'
-ORDER BY logged_at DESC LIMIT 20;
+`stuck_minutes=0` resets all processing rows for that service. Use only during controlled recovery.
+
+### SimSwap or ESIM Fails
+
+They are not implemented. Disable them:
+
+```env
+SIMSWAP_ENABLED=false
+ESIM_ENABLED=false
 ```
 
-Verify the callback URL is registered with Pyro and is publicly accessible:
-```bash
-curl -X POST https://mitra.bsnl.co.in/smpyro/callback/recharge \
-  -H "Content-Type: application/json" \
-  -d '{"statusCode":2000,"data":{"transactionId":99999}}'
-# Should return: {"received":true,"note":"transaction not found"}
-# (not found is fine — it proves the endpoint is reachable)
-```
+## Development Notes
 
----
+### Adding a Debit Service
 
-## 14. Quick reference
+1. Implement an adapter in `app/debit/services/`.
+2. Satisfy the protocol in `app/debit/services/base.py`.
+3. Register it in `app/debit/services/registry.py`.
+4. Add settings in `app/config.py` and `.env.example`.
+5. Add schema and audit requirements.
+6. Add tests for claim, mapping, success writeback, failure writeback, and stuck reset.
+7. Keep it disabled until tested end to end.
 
-### Docker commands
-```bash
-docker compose up -d            # Start all containers in background
-docker compose down             # Stop and remove containers
-docker compose restart          # Restart all containers
-docker compose ps               # Show container status
-docker compose logs -f          # Follow live logs
-docker compose logs frc-recharge # Logs for app container only
-docker compose build            # Rebuild image after code changes
-docker compose exec frc-recharge bash  # Open shell inside container
-```
+### Why DB Calls Use `asyncio.to_thread()`
 
-### Admin endpoints
-```bash
-# Health check
-curl https://mitra.bsnl.co.in/smpyro/health
+The code uses synchronous database libraries. To avoid blocking the FastAPI event loop, blocking DB operations are wrapped in `asyncio.to_thread()`.
 
-# Token status
-curl https://mitra.bsnl.co.in/smpyro/token-status
+### Why Uvicorn Uses One Worker
 
-# Manually run batch population
-curl -X POST https://mitra.bsnl.co.in/smpyro/admin/trigger-batch-population
+The scheduler is in-process. More than one worker would create more than one scheduler, causing duplicate scheduled processing.
 
-# Manually run recharge dispatch
-curl -X POST https://mitra.bsnl.co.in/smpyro/admin/trigger-recharge
+## Production Checklist
 
-# Manually run status check
-curl -X POST https://mitra.bsnl.co.in/smpyro/admin/trigger-status-check
+Before production:
 
-# Interactive API docs
-open https://mitra.bsnl.co.in/smpyro/docs
-```
+- Fill all required `.env` values.
+- Keep `.env` out of Git.
+- Run PostgreSQL schema scripts.
+- Confirm Oracle table names and grants.
+- Confirm `CAF_ADMIN.F_DECRYPT` is available for FancySale.
+- Confirm Pyro callback URL is registered and reachable.
+- Put the service behind TLS and a reverse proxy.
+- Protect admin endpoints with authentication or network controls.
+- Keep Uvicorn worker count at `1` unless scheduler is moved to a separate process.
+- Keep `SIMSWAP_ENABLED=false` and `ESIM_ENABLED=false` until implemented.
+- Review `issues.md` for known production-readiness gaps.
 
-### Schedule summary
-```
-00:05  — Re-authenticate with Pyro (fresh sessionToken)
-07:00  — Batch population (Oracle BCD → Postgres frc_pyro_request_data)
-*/30m  — Recharge dispatch (push push_flag N/E rows to Pyro)
-*/5m   — Status check (check push_flag P rows with no callback)
-```
-
-### File to edit for each change
-
-| What you want to change | File to edit |
-|---|---|
-| Database credentials, Pyro URL/key | `.env` |
-| Batch schedule time | `.env` → `BATCH_POPULATION_HOUR` |
-| Oracle BCD query / filters | `app/db/oracle.py` |
-| Postgres queries | `app/db/postgres.py` |
-| cos_bcd join logic | `app/db/postgres.py` → `fetch_cos_bcd_for_gsms()` |
-| BCD status codes | `app/db/oracle.py` → `BCD_STATUS_*` constants |
-| Recharge retry count | `.env` → `RECHARGE_BATCH_SIZE` or DB `max_retries` column |
-| Pyro API endpoints | `app/pyro_client.py` |
-| Encryption algorithm | `app/encryption.py` |
-| Callback handling | `app/callback.py` |
-| Nginx SSL config | `nginx/conf.d/frc.conf` |
-
-### Deployment
-
-On Windows dev PC:
-bash# Build for linux/amd64 (server architecture)
-docker buildx build --platform linux/amd64 -t frc_recharge_service:v1 .
-# use :latest/v2/etc
-
-# Save and compress
-docker save frc_recharge_service:v1 | gzip > frc_recharge.tar.gz
-
-# Copy to server (use your server's user and IP)
-scp frc_recharge.tar.gz m01400120u1@10.201.222.67:~
-scp frc_recharge.tar.gz m01400120u1@10.201.222.67:/home/m01400120u1/autofrc/
-inside server: nano docker-compose.yml
-services:
-
-  frc-recharge:
-    image: frc_recharge_service:latest
-    container_name: frc_recharge_service
-    restart: unless-stopped
-
-    env_file:
-      - .env
-
-    ports:
-      - "8010:8000"
-
-    ulimits:
-      nofile:
-        soft: 65536
-        hard: 65536
-
-    networks:
-      - frc_net
-
-    healthcheck:
-      test: ["CMD", "python", "-c",
-             "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
-      interval: 30s
-      timeout: 10s
-      retries: 3
-      start_period: 45s
-
-    logging:
-      driver: "json-file"
-      options:
-        max-size: "10m"
-        max-file: "5"
-
-
-networks:
-  frc_net:
-    driver: bridge
-scp .env m01400120u1@10.201.222.67:/home/m01400120u1/autofrc/
-If gzip is not available in your Windows terminal, use Git Bash or WSL. Alternatively save without compression:
-bashdocker save frc_recharge_service:latest -o frc_recharge.tar
-scp frc_recharge.tar user@10.x.x.x:/opt/frc/
-
-
-On the server:
-bashcd /opt/frc
-
-# Load the image
-docker load < frc_recharge.tar.gz
-
-# Make sure your .env and docker-compose.yml are here
-ls -la
-
-# Start the service
-docker compose up -d
-
-# Verify
-docker compose ps
-docker compose logs -f frc-recharge
-
-For subsequent deployments, same steps — rebuild on PC, scp, then on server:
-bashdocker compose down
-docker load < frc_recharge.tar.gz
-docker compose up -d
-
-One thing to update in docker-compose.yml on the server — since the image is pre-built and loaded, remove the build: block so compose doesn't try to build it:
-yamlservices:
-  frc-recharge:
-    image: frc_recharge_service:latest   # ← use loaded image directly
-    # build: block removed
-    ...
-
-    docker images | grep frc_recharge_service
-    docker rmi frc_recharge_service:v1

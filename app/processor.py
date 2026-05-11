@@ -60,7 +60,8 @@ async def process_pending_recharges(batch_size: int = 500) -> dict:
         gsmno         = row["gsmno"]
         dealer_msisdn = row["vendormsisdn"] or row["ctopup_number"]
         amount        = int(row["frcamt"])
-        mpin          = decrypt(row["mpin"], settings.pyro_secret_key)  # already 3DES-encrypted in DB
+        mpin_key      = settings.mpin_encryption_key or settings.pyro_secret_key
+        mpin          = decrypt(row["mpin"], mpin_key)  # already 3DES-encrypted in DB
         attempt       = int(row["retry_count"]) + 1
         # client_txn_id = row.get("client_txn_id") or str(reqid).zfill(5)[:15]
 

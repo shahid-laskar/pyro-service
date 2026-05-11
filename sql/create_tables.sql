@@ -82,6 +82,9 @@ CREATE TABLE IF NOT EXISTS public.frc_pyro_request_data (
     push_flag           VARCHAR(1)      DEFAULT 'N'                 NOT NULL,
     push_remarks        VARCHAR(200),
     push_date           TIMESTAMPTZ,
+    claim_id            VARCHAR(64),
+    claimed_at          TIMESTAMPTZ,
+    claim_expires_at    TIMESTAMPTZ,
 
     -- ── Batch tracking ───────────────────────────────────────────────────────
     batch_date          DATE            DEFAULT CURRENT_DATE         NOT NULL,
@@ -172,6 +175,10 @@ CREATE TABLE IF NOT EXISTS public.frc_pyro_request_data (
 -- Primary batch pickup: push_flag IN ('N','E') and batch_date
 CREATE INDEX idx_frc_pyro_pickup
     ON public.frc_pyro_request_data (push_flag, batch_date, created_at);
+
+CREATE INDEX idx_frc_pyro_claim
+    ON public.frc_pyro_request_data (claim_expires_at)
+    WHERE claim_id IS NOT NULL;
 
 -- Callback and status check lookup by Pyro transaction ID
 CREATE INDEX idx_frc_pyro_trans_id
@@ -298,7 +305,7 @@ CREATE TABLE IF NOT EXISTS public.frc_txn_log (
     CONSTRAINT frc_txn_log_stage_chk
         CHECK (api_stage IN (
             'AUTH', 'REFRESH_TOKEN', 'ACTION_TOKEN',
-            'RECHARGE', 'STATUS_CHECK', 'CALLBACK_RECV'
+            'RECHARGE', 'STATUS_CHECK', 'CALLBACK_RECV', 'CLEANUP'
         )),
 
     CONSTRAINT frc_txn_log_success_chk
@@ -339,3 +346,27 @@ COMMENT ON TABLE public.frc_pyro_request_data IS
 COMMENT ON TABLE public.frc_txn_log IS
     'Immutable audit log of every Pyro API interaction. '
     'Never updated after insert. Referenced by frc_pyro_request_data.reqid.';
+
+-- =============================================================================
+-- TABLE 3: oracle_writeback_outbox
+-- =============================================================================
+-- Durable record of Oracle writeback failures that need reconciliation/retry.
+
+CREATE TABLE IF NOT EXISTS public.oracle_writeback_outbox (
+    id              BIGSERIAL PRIMARY KEY,
+    flow_type       VARCHAR(30) NOT NULL,
+    operation       VARCHAR(80) NOT NULL,
+    reference_id    VARCHAR(100) NOT NULL,
+    target_status   VARCHAR(30),
+    payload         JSONB NOT NULL,
+    error_detail    TEXT,
+    attempt_count   INTEGER NOT NULL DEFAULT 0,
+    resolved        CHAR(1) NOT NULL DEFAULT 'N' CHECK (resolved IN ('Y', 'N')),
+    last_attempt_at TIMESTAMPTZ,
+    resolved_at     TIMESTAMPTZ,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_oracle_writeback_outbox_open
+    ON public.oracle_writeback_outbox (resolved, flow_type, created_at)
+    WHERE resolved = 'N';

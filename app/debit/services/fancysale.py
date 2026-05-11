@@ -48,6 +48,7 @@ class FancySaleAdapter:
     """Full implementation of DebitServiceAdapter for FancySale."""
 
     service_type  = "FANCYSALE"
+    implemented   = True
 
     def __init__(
         self,
@@ -203,6 +204,22 @@ class FancySaleAdapter:
                 "[FANCYSALE] mark_success DB failure (non-fatal) REFID=%s: %s",
                 record["refid"], exc
             )
+            try:
+                from app.db.writeback_outbox import record_oracle_writeback_failure
+                record_oracle_writeback_failure(
+                    flow_type="FANCYSALE",
+                    operation="mark_success",
+                    reference_id=str(record["refid"]),
+                    target_status=VS_STATUS_Y,
+                    payload={
+                        "refid": record["refid"],
+                        "pyro_txn_id": pyro_txn_id,
+                        "remarks": remarks,
+                    },
+                    error_detail=str(exc),
+                )
+            except Exception:
+                logger.exception("[FANCYSALE] failed to record success writeback outbox")
 
     def mark_failed(self, record: dict, remarks: str) -> None:
         """Write R + PYRO_REMARKS to Oracle."""
@@ -231,6 +248,21 @@ class FancySaleAdapter:
                 "[FANCYSALE] mark_failed DB failure (non-fatal) REFID=%s: %s",
                 record["refid"], exc
             )
+            try:
+                from app.db.writeback_outbox import record_oracle_writeback_failure
+                record_oracle_writeback_failure(
+                    flow_type="FANCYSALE",
+                    operation="mark_failed",
+                    reference_id=str(record["refid"]),
+                    target_status=VS_STATUS_R,
+                    payload={
+                        "refid": record["refid"],
+                        "remarks": remarks,
+                    },
+                    error_detail=str(exc),
+                )
+            except Exception:
+                logger.exception("[FANCYSALE] failed to record failure writeback outbox")
 
     def reset_stuck_processing(self, stuck_minutes: int) -> int:
         """

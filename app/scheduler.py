@@ -153,13 +153,13 @@ def start_scheduler():
     # ── FRC: batch population (every 1 h, immediate on startup) ───────────────
     scheduler.add_job(
         _batch_population_job,
-        IntervalTrigger(hours=1),
+        IntervalTrigger(minutes=settings.batch_population_interval_minutes),
         id="batch_population",
         replace_existing=True,
         max_instances=1,
         coalesce=True,
         misfire_grace_time=120,
-        next_run_time=now,
+        next_run_time=now if settings.run_batch_on_startup else None,
     )
 
     # ── FRC: recharge (every 30 min, immediate on startup) ────────────────────
@@ -171,7 +171,7 @@ def start_scheduler():
         max_instances=1,
         coalesce=True,
         misfire_grace_time=60,
-        next_run_time=now,
+        next_run_time=now if settings.run_recharge_on_startup else None,
     )
 
     # ── FRC: status check (every 5 min) ───────────────────────────────────────
@@ -197,8 +197,9 @@ def start_scheduler():
             max_instances=1,
             coalesce=True,
             misfire_grace_time=60,
-            # Enabled services run immediately; disabled services wait for first interval
-            next_run_time=now if adapter.enabled else None,
+            next_run_time=now
+            if adapter.enabled and settings.run_debit_on_startup
+            else None,
         )
 
     # ── Stuck-record cleanup (FRC + all debit services, every 15 min) ─────────
@@ -210,7 +211,7 @@ def start_scheduler():
         max_instances=1,
         coalesce=True,
         misfire_grace_time=60,
-        next_run_time=now,   # run on startup to clear pre-existing stuck rows
+        next_run_time=now if settings.run_cleanup_on_startup else None,
     )
 
     # ── Debit: daily re-auth (00:10 — 5 min after FRC to stagger DB load) ─────
@@ -226,14 +227,19 @@ def start_scheduler():
     scheduler.start()
     logger.info(
         "Scheduler started -- "
-        "batch_pop: every 1hr (immediate) | "
-        "recharge: every 30min (immediate) | "
+        "batch_pop: every %dmin (startup=%s) | "
+        "recharge: every 30min (startup=%s) | "
         "status_check: every 5min | "
         "daily_auth: 00:05 | "
-        "debit_fancysale: every %dmin (immediate if enabled) | "
-        "stuck_cleanup: every 15min (immediate) | "
+        "debit_fancysale: every %dmin (startup=%s if enabled) | "
+        "stuck_cleanup: every 15min (startup=%s) | "
         "debit_daily_auth: 00:10",
+        settings.batch_population_interval_minutes,
+        settings.run_batch_on_startup,
+        settings.run_recharge_on_startup,
         settings.fancysale_interval_minutes,
+        settings.run_debit_on_startup,
+        settings.run_cleanup_on_startup,
     )
 
 

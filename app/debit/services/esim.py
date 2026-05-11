@@ -20,6 +20,7 @@ logger = logging.getLogger(__name__)
 
 class EsimAdapter:
     service_type = "ESIM"
+    implemented = False
 
     def __init__(
         self,

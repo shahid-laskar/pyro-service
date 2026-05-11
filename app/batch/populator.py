@@ -11,7 +11,7 @@ logger = logging.getLogger(__name__)
 
 
 def _encrypt_mpin(mpin: str) -> str:
-    return encrypt(mpin, settings.pyro_secret_key)
+    return encrypt(mpin, settings.mpin_encryption_key or settings.pyro_secret_key)
 
 
 def run_batch_population() -> dict:

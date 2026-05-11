@@ -15,10 +15,11 @@ import asyncio
 import logging
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 
 from app.config import settings
 from app.debit.token_managers import ALL_DEBIT_TOKEN_MANAGERS
+from app.security import require_admin_api_key
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -52,7 +53,11 @@ async def debit_status():
     }
 
 
-@router.post("/admin/trigger-debit/{service_type}", tags=["Admin"])
+@router.post(
+    "/admin/trigger-debit/{service_type}",
+    tags=["Admin"],
+    dependencies=[Depends(require_admin_api_key)],
+)
 async def trigger_debit(service_type: str):
     """Manually trigger a debit batch for the named service (e.g. FANCYSALE)."""
     from app.debit.processor import run_debit_batch
@@ -67,7 +72,11 @@ async def trigger_debit(service_type: str):
     return {"triggered": True, "summary": summary}
 
 
-@router.post("/admin/reset-stuck-debit/{service_type}", tags=["Admin"])
+@router.post(
+    "/admin/reset-stuck-debit/{service_type}",
+    tags=["Admin"],
+    dependencies=[Depends(require_admin_api_key)],
+)
 async def reset_stuck_debit(service_type: str, stuck_minutes: int = 0):
     """
     Emergency reset: move all CAF_ENTRY_DONE='P' records back to 'N' for a service.
@@ -88,7 +97,11 @@ async def reset_stuck_debit(service_type: str, stuck_minutes: int = 0):
     }
 
 
-@router.post("/admin/trigger-frc-stuck-cleanup", tags=["Admin"])
+@router.post(
+    "/admin/trigger-frc-stuck-cleanup",
+    tags=["Admin"],
+    dependencies=[Depends(require_admin_api_key)],
+)
 async def trigger_frc_stuck_cleanup():
     """Manually run the FRC stuck-record cleanup job."""
     from app.cleanup.frc_cleanup import cleanup_stuck_frc_rows

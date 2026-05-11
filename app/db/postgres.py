@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Generator, List, Optional
@@ -50,6 +51,10 @@ def close_pg_pool() -> None:
         _pool.closeall()
         _pool = None
         logger.info("Postgres pool closed")
+
+
+def is_pg_pool_ready() -> bool:
+    return _pool is not None
 
 
 @contextmanager
@@ -203,21 +208,39 @@ def bulk_insert_frc_requests(rows: List[dict]) -> List[dict]:
 # ── Recharge state machine ─────────────────────────────────────────────────────
 
 def fetch_pending_rows(batch_size: int = 500) -> List[dict]:
+    claim_id = str(uuid.uuid4())
     sql = """
-        SELECT
-            reqid, caf_serial_no, gsmno, batch_date, kyc_mode,
-            vendormsisdn, ctopup_number, frcamt, mpin, mpin_length,
-            push_flag, retry_count, max_retries, client_txn_id
-        FROM public.frc_pyro_request_data
-        WHERE in_status   = 'C'
-          AND push_flag   IN ('N', 'E')
-          AND retry_count <= max_retries
-        ORDER BY created_at ASC
-        LIMIT %s
+        WITH picked AS (
+            SELECT reqid
+            FROM public.frc_pyro_request_data
+            WHERE in_status = 'C'
+              AND push_flag IN ('N', 'E')
+              AND retry_count < max_retries
+              AND (
+                  claim_id IS NULL
+                  OR claim_expires_at IS NULL
+                  OR claim_expires_at < CURRENT_TIMESTAMP
+              )
+            ORDER BY created_at ASC
+            FOR UPDATE SKIP LOCKED
+            LIMIT %s
+        )
+        UPDATE public.frc_pyro_request_data AS t
+        SET
+            claim_id = %s,
+            claimed_at = CURRENT_TIMESTAMP,
+            claim_expires_at = CURRENT_TIMESTAMP + (%s * INTERVAL '1 minute'),
+            updated_ts = CURRENT_TIMESTAMP
+        FROM picked
+        WHERE t.reqid = picked.reqid
+        RETURNING
+            t.reqid, t.caf_serial_no, t.gsmno, t.batch_date, t.kyc_mode,
+            t.vendormsisdn, t.ctopup_number, t.frcamt, t.mpin, t.mpin_length,
+            t.push_flag, t.retry_count, t.max_retries, t.client_txn_id
     """
     with get_pg_conn() as conn:
         with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
-            cur.execute(sql, (batch_size,))
+            cur.execute(sql, (batch_size, claim_id, settings.frc_claim_timeout_minutes))
             return [dict(r) for r in cur.fetchall()]
 
 
@@ -238,6 +261,9 @@ def mark_as_pushed(reqid: int, pyro_trans_id: int, response_text: str,
             msg_afterreq            = %s,
             pyro_status             = 'REG',
             client_txn_id           = %s,
+            claim_id                = NULL,
+            claimed_at              = NULL,
+            claim_expires_at        = NULL,
             updated_ts              = CURRENT_TIMESTAMP
         WHERE reqid = %s
     """
@@ -263,6 +289,9 @@ def mark_as_success(reqid: int, response_text: str,balance_before: float,
             msg_aftertr             = %s,
             replyrecvd_date         = CURRENT_TIMESTAMP,
             push_remarks            = 'Recharge successful',
+            claim_id                = NULL,
+            claimed_at              = NULL,
+            claim_expires_at        = NULL,
             updated_ts              = CURRENT_TIMESTAMP
         WHERE reqid = %s
     """
@@ -287,6 +316,9 @@ def mark_as_failed(reqid: int, push_flag: str, remarks: str,
             pyro_final_statuscode   = COALESCE(%s, pyro_final_statuscode),
             completed_at            = CASE WHEN %s THEN CURRENT_TIMESTAMP ELSE completed_at END,
             pyro_status             = CASE WHEN %s THEN 'FAL' ELSE pyro_status END,
+            claim_id                = NULL,
+            claimed_at              = NULL,
+            claim_expires_at        = NULL,
             updated_ts              = CURRENT_TIMESTAMP
         WHERE reqid = %s
     """
@@ -333,7 +365,9 @@ def update_status_check_attempt(reqid: int) -> None:
 
 def find_row_by_pyro_trans_id(pyro_trans_id: int) -> Optional[dict]:
     sql = """
-        SELECT reqid, caf_serial_no, gsmno, batch_date, push_flag
+        SELECT
+            reqid, caf_serial_no, gsmno, batch_date, push_flag,
+            client_txn_id, frcamt
         FROM public.frc_pyro_request_data
         WHERE pyro_trans_id = %s
     """

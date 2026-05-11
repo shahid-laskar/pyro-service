@@ -14,6 +14,7 @@ class Settings(BaseSettings):
     pyro_login_id: str
     pyro_password: str
     pyro_secret_key: str
+    mpin_encryption_key: str = ""
 
     # ── Oracle DB (BCD + VANITYSALE tables) ──────────────────────────────────
     oracle_user: str
@@ -31,15 +32,23 @@ class Settings(BaseSettings):
 
     # ── Deployment ────────────────────────────────────────────────────────────
     callback_base_url: str
+    root_path: str = "/smpyro"
+    admin_api_key: str = ""
+    callback_secret: str = ""
 
     # ── Scheduler ─────────────────────────────────────────────────────────────
     enable_scheduler: bool = True
-    batch_population_hour: int = 7
-    batch_population_minute: int = 0
+    batch_population_interval_minutes: int = 60
+    run_batch_on_startup: bool = False
+    run_recharge_on_startup: bool = False
+    run_debit_on_startup: bool = False
+    run_cleanup_on_startup: bool = True
     oracle_batch_fetch_size: int = 500
 
     # ── FRC recharge processing ───────────────────────────────────────────────
     recharge_batch_size: int = 500
+    status_check_max_attempts: int = 5
+    frc_claim_timeout_minutes: int = 15
 
     # ── FancySale debit credentials ───────────────────────────────────────────
     fancysale_api_key: str = ""
@@ -71,6 +80,7 @@ class Settings(BaseSettings):
     # FRC: mark Postgres push_flag P→F after this many minutes
     # Must be > 60 (status_checker window is 2–60 min)
     frc_stuck_minutes: int = 75
+    validate_disabled_debit_credentials: bool = False
 
 
 settings = Settings()

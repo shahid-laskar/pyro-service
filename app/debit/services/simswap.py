@@ -20,6 +20,7 @@ logger = logging.getLogger(__name__)
 
 class SimswapAdapter:
     service_type = "SIMSWAP"
+    implemented = False
 
     def __init__(
         self,
