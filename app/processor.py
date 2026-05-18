@@ -41,6 +41,21 @@ from app.encryption import decrypt
 
 logger = logging.getLogger(__name__)
 
+async def _handle_transient(row, reqid, caf, remarks, response_text, status_code):
+    attempt = int(row["retry_count"]) + 1
+    flag = FLAG_FAILED if attempt >= int(row["max_retries"]) else FLAG_RETRY
+    await async_mark_as_failed(reqid, flag, remarks, response_text, status_code)
+
+    if attempt >= int(row["max_retries"]):
+        await asyncio.to_thread(
+            update_bcd_status, caf, reqid, BCD_STATUS_F,
+            f"Max retries exhausted. Last error: {remarks}"
+        )
+        logger.warning("reqid=%s max retries exhausted -> BCD=F: %s", reqid, remarks)
+    else:
+        logger.warning("reqid=%s TRANSIENT (retry %d/%d): %s",
+                       reqid, attempt, row["max_retries"], remarks)
+    return flag
 
 async def process_pending_recharges(batch_size: int = 500) -> dict:
     """
@@ -51,7 +66,18 @@ async def process_pending_recharges(batch_size: int = 500) -> dict:
     if not rows:
         logger.info("Processor: no pending rows")
         return {"processed": 0, "registered": 0, "perm_failed": 0, "retryable": 0}
-
+    
+    if not token_manager.session_token or not token_manager.access_token:
+        logger.warning("Processor: Pyro tokens missing before recharge batch; authenticating once")
+        if not await token_manager.authenticate():
+            logger.error("Processor: Pyro authentication unavailable; deferring recharge batch")
+            return {
+                "processed": 0,
+                "registered": 0,
+                "perm_failed": 0,
+                "retryable": 0,
+                "auth_failed": True,
+            }
     registered = perm_failed = retryable = 0
     exhausted_dealers = set()
     for row in rows:
@@ -105,6 +131,17 @@ async def process_pending_recharges(batch_size: int = 500) -> dict:
             logger.info("reqid=%s registered -- pyroTxnId=%s", reqid, pyro_trans_id)
             registered += 1
 
+        elif status_code == -1 and response.get("message") == "Failed to generate action token":
+            remarks = "[-1] Failed to generate action token"
+            await async_mark_as_failed(reqid, FLAG_RETRY, remarks,
+                                       response_text, status_code)
+            retryable += 1
+            logger.warning(
+                "reqid=%s TRANSIENT: action token unavailable; aborting remainder of batch",
+                reqid,
+            )
+            break
+        
         elif status_code == 405:
             exhausted_dealers.add(dealer_msisdn)
             remarks = f"[405] Insufficient dealer balance — dealerMsisdn={dealer_msisdn}"
@@ -138,25 +175,28 @@ async def process_pending_recharges(batch_size: int = 500) -> dict:
             logger.warning("reqid=%s PERMANENT [%s]: %s", reqid, bcd_status, remarks)
             perm_failed += 1
 
-        else:
-            # Transient -- retry on next scheduler run
-            # BCD not updated yet; updated to F only after max retries exhausted
-            remarks = f"[{status_code}] {response.get('message', 'Transient error')}"
-            new_retry_count = attempt  # attempt = retry_count + 1 already
-            flag = FLAG_FAILED if new_retry_count >= int(row["max_retries"]) else FLAG_RETRY
-            await async_mark_as_failed(reqid, flag, remarks, response_text, status_code)            
+        elif status_code in (5001, 5002):
+            logger.error("Auth credential error (%s) — triggering re-auth and aborting batch", status_code)
+            await token_manager.authenticate()
+            await async_mark_as_failed(reqid, FLAG_RETRY,
+                                    f"[{status_code}] Auth error — will retry after credential fix",
+                                    response_text, status_code)
+            retryable += 1
+            break
+        
+        elif status_code in (415, 5016):
+            remarks = f"[{status_code}] Duplicate subscriber window — retry after 15 min"
+            await _handle_transient(row, reqid, caf, remarks, response_text, status_code)
+            retryable += 1
 
-            # If this was the last retry, update BCD to F
-            if new_retry_count >= int(row["max_retries"]):
-                await asyncio.to_thread(
-                    update_bcd_status, caf, reqid, BCD_STATUS_F,
-                    f"Max retries exhausted. Last error: {remarks}"
-                )
-                logger.warning("reqid=%s max retries exhausted -> BCD=F: %s",
-                               reqid, remarks)
-            else:
-                logger.warning("reqid=%s TRANSIENT (retry %d/%d): %s",
-                               reqid, new_retry_count, row["max_retries"], remarks)
+        elif status_code in (500, 5000):
+            remarks = f"[{status_code}] Pyro/IN transient error — will retry"
+            await _handle_transient(row, reqid, caf, remarks, response_text, status_code)
+            retryable += 1
+
+        else:
+            remarks = f"[{status_code}] {response.get('message', 'Transient error')}"
+            await _handle_transient(row, reqid, caf, remarks, response_text, status_code)
             retryable += 1
 
     summary = {

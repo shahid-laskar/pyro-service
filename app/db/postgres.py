@@ -40,6 +40,10 @@ def init_pg_pool() -> None:
         database=settings.pg_database,
         user=settings.pg_user,
         password=settings.pg_password,
+        keepalives=1,
+        keepalives_idle=30,
+        keepalives_interval=10,
+        keepalives_count=5,
     )
     logger.info("Postgres pool initialised (min=%d max=%d)",
                 settings.pg_min_conn, settings.pg_max_conn)
@@ -60,11 +64,19 @@ def is_pg_pool_ready() -> bool:
 @contextmanager
 def get_pg_conn() -> Generator:
     conn = _pool.getconn()
+    
+    if conn.closed:
+        logger.warning("Postgres: stale connection detected on checkout — replacing")
+        _pool.putconn(conn, close=True)
+        conn = _pool.getconn()
     try:
         yield conn
         conn.commit()
     except Exception:
-        conn.rollback()
+        try:
+            conn.rollback()
+        except Exception:
+            pass  # connection may have died mid-operation; ignore rollback error
         raise
     finally:
         _pool.putconn(conn)
@@ -83,7 +95,7 @@ def fetch_cos_bcd_for_gsms(gsm_numbers: List[str]) -> List[dict]:
             cb.gsmnumber,
             cb.caf_serial_no,
             cb.de_csccode,
-            cb.circle_code,
+            cb.circle_code::TEXT AS circle_code,
             cb.live_photo_time                  AS live_photo_time,
             cb.frc_plan_name                    AS frc_plan_name,
             cb.frc_plan_code                    AS frc_plan_code,
@@ -123,7 +135,7 @@ def fetch_cos_bcd_for_gsms(gsm_numbers: List[str]) -> List[dict]:
             cb.gsmnumber,
             cb.caf_serial_no,
             cb.de_csccode,
-            cb.circle_code,
+            cb.circle_code::TEXT AS circle_code,
             cb.customer_photo_time              AS live_photo_time,
             fp.plan_name                        AS frc_plan_name,
             fp.plan_code                        AS frc_plan_code,
@@ -171,19 +183,19 @@ def bulk_insert_frc_requests(rows: List[dict]) -> List[dict]:
             edate, reqdate,
             frc_plan_name, frc_plan_code, frc_category_code, frcamt,
             ctopup_number, vendormsisdn, vendorid,
-            mpin, mpin_length,
+            mpin, mpin_length,max_retries,
             kyc_mode,
             in_status, pyro_status, push_flag,
-            batch_date, created_at, inserted_at,
+            batch_date, created_at
         ) VALUES (
             %(caf_serial_no)s, %(gsmno)s, %(csccode)s, %(circle_code)s,
             %(edate)s, %(reqdate)s,
             %(frc_plan_name)s, %(frc_plan_code)s, %(frc_category_code)s, %(frcamt)s,
             %(ctopup_number)s, %(vendormsisdn)s, %(vendorid)s,
-            %(mpin)s, %(mpin_length)s,
+            %(mpin)s, %(mpin_length)s,%(max_retries)s,
             %(kyc_mode)s,
             'C', 'N', 'N',
-            CURRENT_DATE, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
+            CURRENT_DATE, CURRENT_TIMESTAMP
         )
         ON CONFLICT (batch_date, caf_serial_no) DO NOTHING
         RETURNING reqid, caf_serial_no
@@ -304,9 +316,11 @@ def mark_as_failed(reqid: int, push_flag: str, remarks: str,
                    response_text: Optional[str] = None,
                    final_statuscode: Optional[int] = None) -> None:
     is_permanent = (push_flag == FLAG_FAILED)
+    client_txn_id = str(reqid).zfill(5)[:15]
     sql = """
         UPDATE public.frc_pyro_request_data
         SET
+            client_txn_id           = %s,
             push_flag               = %s,
             push_remarks            = %s,
             last_error_msg          = %s,
@@ -325,6 +339,7 @@ def mark_as_failed(reqid: int, push_flag: str, remarks: str,
     with get_pg_conn() as conn:
         with conn.cursor() as cur:
             cur.execute(sql, (
+                client_txn_id,
                 push_flag, remarks[:200], remarks[:500], response_text,
                 is_permanent, is_permanent, final_statuscode,
                 is_permanent, is_permanent, reqid,

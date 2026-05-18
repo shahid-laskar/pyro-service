@@ -1,14 +1,4 @@
-"""
-app/auth/token_manager.py
--------------------------
-PyroAuthService manages session/access/action tokens for a single Pyro credential set.
-
-Change vs original: __init__ now accepts all credentials as constructor arguments so that
-multiple service-specific instances (FRC, FancySale, SimSwap, ESIM) can coexist.
-The module-level `token_manager` singleton passes FRC settings explicitly — zero change
-in behaviour for all existing callers.
-"""
-
+import asyncio
 import base64
 import json
 import logging
@@ -44,12 +34,16 @@ class PyroAuthService:
         self.session_token:     Optional[str]   = None
         self.access_token:      Optional[str]   = None
         self._access_token_exp: Optional[float] = None  # Unix timestamp from JWT
+        self._auth_lock = asyncio.Lock()
 
     # ── Helpers ────────────────────────────────────────────────────────────────
 
     def _base_headers(self) -> dict:
         return {"apiKey": self.api_key}
-
+    
+    def _timeout(self) -> httpx.Timeout:
+        return httpx.Timeout(settings.pyro_request_timeout_seconds)
+        
     def _parse_jwt_exp(self, token: str) -> Optional[float]:
         """Extract exp claim from JWT payload — no signature validation needed."""
         try:
@@ -90,30 +84,44 @@ class PyroAuthService:
         Request encrypted. Response is plain JSON in the current Pyro environment.
         Called on startup and daily by scheduler.
         """
-        body = {"loginId": self.login_id, "password": self.password}
-        encrypted_body = encrypt(json.dumps(body), self.secret_key)
+        async with self._auth_lock:
+            body = {"loginId": self.login_id, "password": self.password}
+            encrypted_body = encrypt(json.dumps(body), self.secret_key)
+            try:
+                async with httpx.AsyncClient(verify=True, timeout=self._timeout()) as client:
+                    resp = await client.post(
+                        f"{self.base_url}/auth-api/authentication",
+                        headers={**self._base_headers(), "Content-Type": "application/json"},
+                        content=encrypted_body,
+                    )
+            except httpx.TimeoutException as exc:
+                logger.error(
+                        "Pyro authentication request timed out after %.1fs: %s",
+                        settings.pyro_request_timeout_seconds,
+                        type(exc).__name__,
+                    )
+                return False
+            except httpx.RequestError as exc:
+                logger.error(
+                        "Pyro authentication request failed with error: %s",
+                        type(exc).__name__,
+                    )
+                return False
 
-        async with httpx.AsyncClient(verify=True, timeout=30.0) as client:
-            resp = await client.post(
-                f"{self.base_url}/auth-api/authentication",
-                headers={**self._base_headers(), "Content-Type": "application/json"},
-                content=encrypted_body,
-            )
+            data = self._parse_pyro_response(resp, "AUTH")
 
-        data = self._parse_pyro_response(resp, "AUTH")
+            if data.get("statusCode") == 2000:
+                d = data["data"]
+                self.session_token     = d["sessionToken"]
+                self.access_token      = d["accessToken"]
+                self._access_token_exp = self._parse_jwt_exp(self.access_token)
+                logger.info("[%s] Pyro authentication successful — user: %s",
+                            self.label, d.get("userName"))
+                return True
 
-        if data.get("statusCode") == 2000:
-            d = data["data"]
-            self.session_token     = d["sessionToken"]
-            self.access_token      = d["accessToken"]
-            self._access_token_exp = self._parse_jwt_exp(self.access_token)
-            logger.info("[%s] Pyro authentication successful — user: %s",
-                        self.label, d.get("userName"))
-            return True
-
-        logger.error("[%s] Pyro authentication failed: %s — %s",
-                     self.label, data.get("statusCode"), data.get("message"))
-        return False
+            logger.error("[%s] Pyro authentication failed: %s — %s",
+                        self.label, data.get("statusCode"), data.get("message"))
+            return False
 
     async def refresh_access_token(self) -> bool:
         """
@@ -121,17 +129,33 @@ class PyroAuthService:
         No request body. Response is plain JSON.
         Always called before generating an action token.
         """
-        async with httpx.AsyncClient(verify=True, timeout=30.0) as client:
-            resp = await client.get(
-                f"{self.base_url}/auth-api/refresh-access-token",
-                headers={
-                    **self._base_headers(),
-                    "sessionToken": self.session_token,
-                    "accessToken":  self.access_token,
-                },
-            )
-            data = resp.json()
-
+        if not self.session_token or not self.access_token:
+            logger.warning("refresh_access_token called before authenticate - re-authenticating")
+            return await self.authenticate()
+        try:
+            async with httpx.AsyncClient(verify=True, timeout=self._timeout()) as client:
+                resp = await client.get(
+                    f"{self.base_url}/auth-api/refresh-access-token",
+                    headers={
+                        **self._base_headers(),
+                        "sessionToken": self.session_token,
+                        "accessToken":  self.access_token,
+                    },
+                )
+            data = self._parse_pyro_response(resp, "REFRESH_ACCESS_TOKEN")
+        except httpx.TimeoutException as exc:
+            logger.error(
+                    "Pyro refresh access token request timed out after %.1fs: %s",
+                    settings.pyro_request_timeout_seconds,
+                    type(exc).__name__,
+                )
+            return False
+        except httpx.RequestError as exc:
+            logger.error(
+                    "Pyro refresh access token request failed with error: %s",
+                    type(exc).__name__,
+                )
+            return False
         if data.get("statusCode") == 2000:
             self.access_token      = data["data"]["accessToken"]
             self._access_token_exp = self._parse_jwt_exp(self.access_token)
@@ -152,17 +176,30 @@ class PyroAuthService:
         if not await self.refresh_access_token():
             logger.error("[%s] Cannot get action token — access token refresh failed", self.label)
             return None
-
-        async with httpx.AsyncClient(verify=True, timeout=30.0) as client:
-            resp = await client.get(
-                f"{self.base_url}/auth-api/generate-action-token",
-                headers={
-                    **self._base_headers(),
-                    "sessionToken": self.session_token,
-                    "accessToken":  self.access_token,
-                },
+        try:
+            async with httpx.AsyncClient(verify=True, timeout=self._timeout()) as client:
+                resp = await client.get(
+                    f"{self.base_url}/auth-api/generate-action-token",
+                    headers={
+                        **self._base_headers(),
+                        "sessionToken": self.session_token,
+                        "accessToken":  self.access_token,
+                    },
+                )
+            data = self._parse_pyro_response(resp, "GENERATE_ACTION_TOKEN")
+        except httpx.TimeoutException as exc:
+            logger.error(
+                "Pyro generate action token request timed out after %.1fs: %s",
+                settings.pyro_request_timeout_seconds,
+                type(exc).__name__,
             )
-            data = resp.json()
+            return None
+        except httpx.RequestError as exc:
+            logger.error(
+                "Pyro generate action token request failed with error: %s",
+                type(exc).__name__,
+            )
+            return None
 
         if data.get("statusCode") == 2000:
             d = data["data"]

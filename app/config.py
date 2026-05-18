@@ -35,10 +35,18 @@ class Settings(BaseSettings):
     root_path: str = "/smpyro"
     admin_api_key: str = ""
     callback_secret: str = ""
-
+    recharge_max_retries: int = 3
     # ── Scheduler ─────────────────────────────────────────────────────────────
     enable_scheduler: bool = True
     batch_population_interval_minutes: int = 60
+    scheduler_auth_hour: int = 0
+    scheduler_auth_minute: int = 5
+    scheduler_batch_population_interval_minutes: int = 30
+    scheduler_recharge_interval_minutes: int = 15
+    scheduler_status_check_interval_minutes: int = 5
+    scheduler_batch_population_grace_seconds: int = 120
+    scheduler_recharge_grace_seconds: int = 60
+    scheduler_status_check_grace_seconds: int = 30
     run_batch_on_startup: bool = False
     run_recharge_on_startup: bool = False
     run_debit_on_startup: bool = False

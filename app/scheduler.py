@@ -57,7 +57,7 @@ async def _recharge_job():
         )
         logger.info("Scheduler: FRC recharge done -- %s", summary)
     except Exception as exc:
-        logger.error("Scheduler: FRC recharge exception: %s", exc)
+        logger.error("Scheduler: FRC recharge exception: %s", exc_info=True)
 
 
 async def _status_check_job():
@@ -143,47 +143,45 @@ def start_scheduler():
     # ── FRC: daily re-auth (00:05) ─────────────────────────────────────────────
     scheduler.add_job(
         _daily_auth_job,
-        CronTrigger(hour=0, minute=5),
+        CronTrigger(hour=settings.scheduler_auth_hour,
+                    minute=settings.scheduler_auth_minute),
         id="daily_auth",
         replace_existing=True,
         max_instances=1,
         coalesce=True,
     )
-
-    # ── FRC: batch population (every 1 h, immediate on startup) ───────────────
     scheduler.add_job(
         _batch_population_job,
-        IntervalTrigger(minutes=settings.batch_population_interval_minutes),
+        IntervalTrigger(minutes=settings.scheduler_batch_population_interval_hours),
         id="batch_population",
         replace_existing=True,
         max_instances=1,
         coalesce=True,
-        misfire_grace_time=120,
+        misfire_grace_time=settings.scheduler_batch_population_grace_seconds,
         next_run_time=now if settings.run_batch_on_startup else None,
     )
 
-    # ── FRC: recharge (every 30 min, immediate on startup) ────────────────────
     scheduler.add_job(
         _recharge_job,
-        IntervalTrigger(minutes=30),
+        IntervalTrigger(minutes=settings.scheduler_recharge_interval_minutes),
         id="recharge_batch",
         replace_existing=True,
         max_instances=1,
         coalesce=True,
-        misfire_grace_time=60,
+        misfire_grace_time=settings.scheduler_recharge_grace_seconds,
         next_run_time=now if settings.run_recharge_on_startup else None,
     )
 
-    # ── FRC: status check (every 5 min) ───────────────────────────────────────
     scheduler.add_job(
         _status_check_job,
-        IntervalTrigger(minutes=5),
+        IntervalTrigger(minutes=settings.scheduler_status_check_interval_minutes),
         id="status_check",
         replace_existing=True,
         max_instances=1,
         coalesce=True,
-        misfire_grace_time=30,
+        misfire_grace_time=settings.scheduler_status_check_grace_seconds,
     )
+   
 
     # ── Debit: one job per service in registry ─────────────────────────────────
     from app.debit.services.registry import SERVICE_REGISTRY
